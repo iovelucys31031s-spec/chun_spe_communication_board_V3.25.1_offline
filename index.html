@@ -1,0 +1,3306 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="mobile-web-app-capable" content="yes">
+    
+    <link rel="manifest" href="manifest.json">
+    <link rel="apple-touch-icon" href="icon.png">
+    
+    <title>有聲注音溝通板(離線版)</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      // 「short」= 只有「螢幕很矮」（手機橫拿）才套用壓縮版面。
+      // 桌機、平板橫向雖然也是 landscape，但高度足夠，維持正常字級與間距。
+      tailwind.config = {
+        theme: { extend: { screens: { short: { raw: '(orientation: landscape) and (max-height: 600px)' } } } }
+      };
+
+      // 瀏覽器的安裝事件常在 React 載入完成「之前」就觸發，
+      // 先在這裡接住，否則一鍵安裝按鈕永遠不會出現。
+      window.__aacInstallPrompt = null;
+      window.addEventListener('beforeinstallprompt', function (e) {
+        e.preventDefault();
+        window.__aacInstallPrompt = e;
+        window.dispatchEvent(new CustomEvent('aac-install-ready'));
+      });
+    </script>
+    <style>
+      /* 舊裝置不支援 dvh 時退回 vh，避免整頁高度變成 auto 而爆版 */
+      .app-shell { height: 100vh; height: 100dvh; }
+
+      /* 鍵盤按鍵：每一顆一律等分寬度，字放多大都不會把隔壁擠開，
+         學生看到的位置就是實際能按的位置。
+         字級再以按鍵自身高度為上限，確保永遠框得住。 */
+      .key-cell { container-type: size; }
+
+      /* 系統檢查視窗：以「實際看得到的高度」為準。
+         dvh 會扣掉網址列，vh 不會——手機橫放又沒進全螢幕時，
+         用 vh 會讓底部的按鈕被切掉。 */
+      .setup-card {
+        max-height: 88vh;
+        max-height: 88dvh;
+        overflow: hidden;
+      }
+      /* 舊瀏覽器不認得 dvh 時，這幾個類別會失效，這裡補上 vh 的退路 */
+      @supports not (height: 1dvh) {
+        .max-h-\[85dvh\] { max-height: 78vh; }
+        .max-h-\[88dvh\] { max-height: 80vh; }
+      }
+      /* 手機橫放（矮螢幕）：左右兩欄各自可捲，但整體不超出畫面 */
+      @media (orientation: landscape) and (max-height: 600px) {
+        .setup-card { max-height: 92dvh; }
+        .setup-scroll { overflow-y: auto; max-height: 100%; }
+      }
+
+      /* 焦點指示器：使用切換開關（switch）掃描、外接鍵盤或輔具的使用者，
+         必須看得見目前選到哪一個按鈕，否則完全無法操作。 */
+      button:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      [tabindex]:focus-visible {
+        outline: 4px solid #1d4ed8 !important;
+        outline-offset: 3px !important;
+        border-radius: 8px;
+      }
+      /* 深色/高對比主題下改用亮色外框，避免藍框看不見 */
+      .theme-contrast button:focus-visible,
+      .theme-contrast input:focus-visible,
+      .theme-contrast select:focus-visible {
+        outline-color: #ffe100 !important;
+      }
+
+      /* 尊重系統的「減少動態效果」設定：
+         注意力障礙、前庭功能異常或畏光的使用者會因閃動而分心或不適。 */
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          animation-duration: 0.001ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.001ms !important;
+          scroll-behavior: auto !important;
+        }
+      }
+    </style>
+    <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.2.0/umd/react.production.min.js"></script>
+    <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.2.0/umd/react-dom.production.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.23.6/babel.min.js"></script>
+</head>
+<body class="overscroll-none overflow-hidden">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo, useRef } = React;
+
+        // --- SVG 圖示 ---
+        const Settings = ({className="w-6 h-6"}) => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className={className}><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>;
+        const Play = ({className="w-6 h-6"}) => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>;
+        const Delete = ({className="w-6 h-6"}) => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M20 5H9l-7 7 7 7h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Z"></path><line x1="18" y1="9" x2="12" y2="15"></line><line x1="12" y1="9" x2="18" y2="15"></line></svg>;
+        const Trash2 = ({className="w-6 h-6"}) => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>;
+        const ArrowLeft = ({className="w-6 h-6"}) => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg>;
+        const Volume2 = ({className="w-6 h-6"}) => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>;
+        const Check = ({className="w-6 h-6"}) => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><polyline points="20 6 9 17 4 12"></polyline></svg>;
+        const Globe = ({className="w-6 h-6"}) => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>;
+        const Maximize = ({className="w-6 h-6"}) => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>;
+        
+        const ToneIcon = ({ char, className }) => {
+            if (char === 'ˊ') return <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" className={className}><path d="M7 18 L17 6" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round"/></svg>;
+            if (char === 'ˋ') return <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" className={className}><path d="M7 6 L17 18" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round"/></svg>;
+            if (char === 'ˇ') return <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" className={className}><path d="M5 12 L11 18 L19 7" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round"/></svg>;
+            if (char === '˙') return <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" className={className}><circle cx="12" cy="12" r="4.5" fill="currentColor"/></svg>;
+            return null;
+        };
+
+        // ================================================================
+        // 【國語注音拼讀規則表】台灣教育部標準
+        // 格式： 拼讀基底 : 一聲字,二聲字,三聲字,四聲字,輕聲字
+        // 說明：
+        //   1. 這裡填的是「該音節對應的國字」，語音引擎會唸出這個國字的音，
+        //      藉此唸出正確的注音拼讀音。
+        //   2. 選字原則：一律挑「常用、且沒有破音」的字，避免語音引擎唸錯或唸不出來。
+        //   3. 若該聲調在國語中不存在（或無字可唸），請填「-」，鍵盤會自動鎖住該聲調。
+        // ================================================================
+        const ZHUYIN_DICT_STR = 
+        "ㄅㄚ:八,拔,把,爸,吧|ㄅㄛ:波,伯,跛,播,蔔|ㄅㄞ:掰,白,百,拜,-|ㄅㄟ:杯,-,北,貝,-|ㄅㄠ:包,雹,飽,抱,-|ㄅㄢ:班,-,板,半,-|ㄅㄣ:奔,-,本,笨,-|ㄅㄤ:幫,-,綁,棒,-|ㄅㄥ:崩,甭,繃,蹦,-|ㄅㄧ:逼,鼻,比,必,-|ㄅㄧㄝ:憋,別,癟,彆,-|ㄅㄧㄠ:標,-,表,鰾,-|ㄅㄧㄢ:邊,-,扁,變,-|ㄅㄧㄣ:賓,-,-,鬢,-|ㄅㄧㄥ:冰,-,餅,病,-|ㄅㄨ:-,不,補,布,-|" +
+        "ㄆㄚ:趴,爬,-,怕,-|ㄆㄛ:坡,婆,頗,破,-|ㄆㄞ:拍,排,迫,派,-|ㄆㄟ:胚,賠,-,配,-|ㄆㄠ:拋,袍,跑,泡,-|ㄆㄡ:剖,-,-,-,-|ㄆㄢ:潘,盤,-,判,-|ㄆㄣ:噴,盆,-,-,-|ㄆㄤ:乓,旁,-,胖,-|ㄆㄥ:砰,朋,捧,碰,-|ㄆㄧ:批,皮,匹,屁,-|ㄆㄧㄝ:撇,-,-,-,-|ㄆㄧㄠ:飄,瓢,瞟,票,-|ㄆㄧㄢ:偏,便,-,片,-|ㄆㄧㄣ:拼,貧,品,聘,-|ㄆㄧㄥ:乒,平,-,-,-|ㄆㄨ:撲,葡,普,瀑,-|" +
+        "ㄇㄚ:媽,麻,馬,罵,嗎|ㄇㄛ:摸,摩,抹,末,麼|ㄇㄜ:-,-,-,-,麼|ㄇㄞ:-,埋,買,賣,-|ㄇㄟ:-,梅,美,妹,-|ㄇㄠ:貓,毛,卯,冒,-|ㄇㄡ:-,謀,某,-,-|ㄇㄢ:-,瞞,滿,慢,-|ㄇㄣ:悶,門,-,悶,們|ㄇㄤ:-,忙,莽,-,-|ㄇㄥ:矇,盟,猛,夢,-|ㄇㄧ:咪,迷,米,密,-|ㄇㄧㄝ:咩,-,-,滅,-|ㄇㄧㄠ:喵,苗,秒,妙,-|ㄇㄧㄡ:-,-,-,謬,-|ㄇㄧㄢ:-,綿,免,麵,-|ㄇㄧㄣ:-,民,敏,-,-|ㄇㄧㄥ:-,明,-,命,-|ㄇㄨ:-,-,母,木,-|" +
+        "ㄈㄚ:發,罰,法,-,-|ㄈㄛ:-,佛,-,-,-|ㄈㄟ:飛,肥,匪,費,-|ㄈㄡ:-,-,否,-,-|ㄈㄢ:翻,凡,反,飯,-|ㄈㄣ:分,焚,粉,份,-|ㄈㄤ:方,房,訪,放,-|ㄈㄥ:風,逢,諷,鳳,-|ㄈㄨ:夫,扶,府,富,-|" +
+        "ㄉㄚ:搭,達,打,大,-|ㄉㄜ:-,德,-,-,的|ㄉㄞ:呆,-,歹,代,-|ㄉㄟ:-,-,得,-,-|ㄉㄠ:刀,-,倒,到,-|ㄉㄡ:都,-,斗,豆,-|ㄉㄢ:單,-,膽,蛋,-|ㄉㄤ:當,-,擋,盪,-|ㄉㄥ:登,-,等,鄧,-|ㄉㄧ:低,迪,底,弟,-|ㄉㄧㄝ:跌,疊,-,-,-|ㄉㄧㄠ:雕,-,-,掉,-|ㄉㄧㄡ:丟,-,-,-,-|ㄉㄧㄢ:顛,-,點,電,-|ㄉㄧㄥ:丁,-,頂,定,-|ㄉㄨ:督,毒,賭,度,-|ㄉㄨㄛ:多,奪,躲,剁,-|ㄉㄨㄟ:堆,-,-,對,-|ㄉㄨㄢ:端,-,短,斷,-|ㄉㄨㄣ:蹲,-,盹,頓,-|ㄉㄨㄥ:東,-,懂,動,-|" +
+        "ㄊㄚ:他,-,塔,踏,-|ㄊㄜ:-,-,-,特,-|ㄊㄞ:胎,台,-,太,-|ㄊㄠ:掏,逃,討,套,-|ㄊㄡ:偷,頭,-,透,-|ㄊㄢ:貪,談,坦,探,-|ㄊㄤ:湯,糖,躺,燙,-|ㄊㄥ:-,疼,-,-,-|ㄊㄧ:梯,提,體,替,-|ㄊㄧㄝ:貼,-,鐵,帖,-|ㄊㄧㄠ:挑,條,窕,跳,-|ㄊㄧㄢ:天,田,舔,-,-|ㄊㄧㄥ:聽,停,挺,-,-|ㄊㄨ:禿,圖,土,兔,-|ㄊㄨㄛ:脫,駝,妥,拓,-|ㄊㄨㄟ:推,頹,腿,退,-|ㄊㄨㄢ:湍,團,-,-,-|ㄊㄨㄣ:吞,屯,-,褪,-|ㄊㄨㄥ:通,同,桶,痛,-|" +
+        "ㄋㄚ:-,拿,哪,那,哪|ㄋㄜ:-,-,-,訥,呢|ㄋㄞ:-,-,奶,耐,-|ㄋㄟ:-,-,餒,內,-|ㄋㄠ:-,撓,腦,鬧,-|ㄋㄢ:-,南,赧,難,-|ㄋㄤ:-,囊,-,-,-|ㄋㄥ:-,能,-,-,-|ㄋㄧ:-,泥,你,膩,-|ㄋㄧㄝ:捏,-,-,孽,-|ㄋㄧㄠ:-,-,鳥,尿,-|ㄋㄧㄡ:妞,牛,扭,拗,-|ㄋㄧㄢ:-,年,捻,念,-|ㄋㄧㄣ:-,您,-,-,-|ㄋㄧㄤ:-,娘,-,釀,-|ㄋㄧㄥ:-,凝,擰,濘,-|ㄋㄨ:-,奴,努,怒,-|ㄋㄨㄛ:-,挪,-,諾,-|ㄋㄨㄢ:-,-,暖,-,-|ㄋㄨㄥ:-,農,-,弄,-|ㄋㄩ:-,-,女,-,-|ㄋㄩㄝ:-,-,-,虐,-|" +
+        "ㄌㄚ:拉,-,喇,辣,啦|ㄌㄜ:-,-,-,樂,了|ㄌㄞ:-,來,-,賴,-|ㄌㄟ:-,雷,壘,淚,-|ㄌㄠ:撈,勞,老,烙,-|ㄌㄡ:摟,樓,簍,漏,-|ㄌㄢ:-,藍,懶,爛,-|ㄌㄤ:-,郎,朗,浪,-|ㄌㄥ:-,稜,冷,愣,-|ㄌㄧ:-,離,里,力,哩|ㄌㄧㄚ:-,-,倆,-,-|ㄌㄧㄝ:咧,-,-,列,-|ㄌㄧㄠ:撩,聊,瞭,料,-|ㄌㄧㄡ:溜,流,柳,六,-|ㄌㄧㄢ:-,連,臉,練,-|ㄌㄧㄣ:-,林,凜,吝,-|ㄌㄧㄤ:-,涼,兩,亮,-|ㄌㄧㄥ:-,鈴,領,另,-|ㄌㄨ:嚕,盧,魯,路,-|ㄌㄨㄛ:囉,羅,裸,落,-|ㄌㄨㄢ:-,攣,卵,亂,-|ㄌㄨㄣ:掄,輪,-,論,-|ㄌㄨㄥ:-,龍,攏,-,-|ㄌㄩ:-,驢,旅,綠,-|ㄌㄩㄝ:-,-,-,略,-|" +
+        "ㄍㄚ:嘎,軋,-,尬,-|ㄍㄜ:哥,格,葛,各,個|ㄍㄞ:該,-,改,蓋,-|ㄍㄟ:-,-,給,-,-|ㄍㄠ:高,-,搞,告,-|ㄍㄡ:溝,-,狗,夠,-|ㄍㄢ:干,-,趕,幹,-|ㄍㄣ:根,-,-,-,-|ㄍㄤ:剛,-,港,槓,-|ㄍㄥ:耕,-,耿,更,-|ㄍㄨ:姑,-,古,故,-|ㄍㄨㄚ:瓜,-,寡,掛,-|ㄍㄨㄛ:鍋,國,果,過,-|ㄍㄨㄞ:乖,-,拐,怪,-|ㄍㄨㄟ:龜,-,鬼,貴,-|ㄍㄨㄢ:關,-,管,慣,-|ㄍㄨㄣ:-,-,滾,棍,-|ㄍㄨㄤ:光,-,廣,逛,-|ㄍㄨㄥ:公,-,拱,共,-|" +
+        "ㄎㄚ:咖,-,卡,-,-|ㄎㄜ:科,殼,可,客,-|ㄎㄞ:開,-,楷,愾,-|ㄎㄠ:-,-,烤,靠,-|ㄎㄡ:摳,-,口,扣,-|ㄎㄢ:刊,-,砍,看,-|ㄎㄣ:-,-,肯,-,-|ㄎㄤ:康,扛,-,抗,-|ㄎㄥ:坑,-,-,-,-|ㄎㄨ:哭,-,苦,庫,-|ㄎㄨㄚ:誇,-,垮,跨,-|ㄎㄨㄛ:-,-,-,擴,-|ㄎㄨㄞ:-,-,-,塊,-|ㄎㄨㄟ:虧,葵,傀,愧,-|ㄎㄨㄢ:寬,-,款,-,-|ㄎㄨㄣ:昆,-,捆,困,-|ㄎㄨㄤ:框,狂,-,況,-|ㄎㄨㄥ:空,-,孔,控,-|" +
+        "ㄏㄚ:哈,蛤,-,-,-|ㄏㄜ:喝,河,-,賀,-|ㄏㄞ:嗨,孩,海,害,-|ㄏㄟ:黑,-,-,-,-|ㄏㄠ:蒿,豪,好,號,-|ㄏㄡ:齁,猴,吼,後,-|ㄏㄢ:憨,寒,喊,漢,-|ㄏㄣ:-,痕,很,恨,-|ㄏㄤ:夯,航,-,-,-|ㄏㄥ:哼,橫,-,-,-|ㄏㄨ:呼,湖,虎,護,-|ㄏㄨㄚ:花,華,-,話,-|ㄏㄨㄛ:豁,活,火,貨,-|ㄏㄨㄞ:-,懷,-,壞,-|ㄏㄨㄟ:灰,回,悔,會,-|ㄏㄨㄢ:歡,環,緩,換,-|ㄏㄨㄣ:婚,魂,-,混,-|ㄏㄨㄤ:荒,黃,謊,晃,-|ㄏㄨㄥ:烘,紅,哄,鬨,-|" +
+        "ㄐㄧ:機,及,幾,記,-|ㄐㄧㄚ:家,夾,假,價,-|ㄐㄧㄝ:街,結,姐,借,-|ㄐㄧㄠ:交,嚼,腳,叫,-|ㄐㄧㄡ:糾,-,久,就,-|ㄐㄧㄢ:尖,-,簡,見,-|ㄐㄧㄣ:今,-,緊,進,-|ㄐㄧㄤ:江,-,講,匠,-|ㄐㄧㄥ:經,-,井,敬,-|ㄐㄩ:居,局,舉,句,-|ㄐㄩㄝ:噘,絕,-,-,-|ㄐㄩㄢ:捐,-,卷,眷,-|ㄐㄩㄣ:軍,-,-,俊,-|ㄐㄩㄥ:-,-,窘,-,-|" +
+        "ㄑㄧ:七,奇,起,氣,-|ㄑㄧㄚ:掐,-,-,恰,-|ㄑㄧㄝ:切,茄,且,竊,-|ㄑㄧㄠ:敲,橋,巧,俏,-|ㄑㄧㄡ:秋,求,糗,-,-|ㄑㄧㄢ:千,前,淺,欠,-|ㄑㄧㄣ:親,琴,寢,沁,-|ㄑㄧㄤ:槍,強,搶,嗆,-|ㄑㄧㄥ:青,情,請,慶,-|ㄑㄩ:區,渠,曲,去,-|ㄑㄩㄝ:缺,瘸,-,確,-|ㄑㄩㄢ:圈,全,犬,勸,-|ㄑㄩㄣ:-,裙,-,-,-|ㄑㄩㄥ:-,窮,-,-,-|" +
+        "ㄒㄧ:西,習,洗,細,-|ㄒㄧㄚ:蝦,霞,-,下,-|ㄒㄧㄝ:些,鞋,寫,謝,-|ㄒㄧㄠ:消,-,曉,笑,-|ㄒㄧㄡ:修,-,朽,秀,-|ㄒㄧㄢ:先,閒,險,現,-|ㄒㄧㄣ:新,-,-,信,-|ㄒㄧㄤ:香,祥,想,向,-|ㄒㄧㄥ:星,行,醒,姓,-|ㄒㄩ:需,徐,許,續,-|ㄒㄩㄝ:靴,學,雪,穴,-|ㄒㄩㄢ:宣,懸,選,炫,-|ㄒㄩㄣ:勳,尋,-,訓,-|ㄒㄩㄥ:兄,熊,-,-,-|" +
+        "ㄓ:知,直,只,至,-|ㄓㄚ:扎,閘,眨,炸,-|ㄓㄜ:遮,折,者,這,著|ㄓㄞ:摘,宅,窄,債,-|ㄓㄠ:招,著,找,照,-|ㄓㄡ:周,軸,肘,咒,-|ㄓㄢ:沾,-,展,站,-|ㄓㄣ:真,-,枕,震,-|ㄓㄤ:張,-,掌,帳,-|ㄓㄥ:蒸,-,整,正,-|ㄓㄨ:豬,竹,主,住,-|ㄓㄨㄚ:抓,-,爪,-,-|ㄓㄨㄛ:桌,濁,-,-,-|ㄓㄨㄞ:-,-,跩,拽,-|ㄓㄨㄟ:追,-,-,墜,-|ㄓㄨㄢ:專,-,轉,賺,-|ㄓㄨㄣ:諄,-,準,-,-|ㄓㄨㄤ:裝,-,-,狀,-|ㄓㄨㄥ:中,-,腫,眾,-|" +
+        "ㄔ:吃,池,尺,斥,-|ㄔㄚ:叉,茶,-,岔,-|ㄔㄜ:車,-,扯,徹,-|ㄔㄞ:拆,柴,-,-,-|ㄔㄠ:超,潮,吵,-,-|ㄔㄡ:抽,愁,醜,臭,-|ㄔㄢ:攙,纏,產,懺,-|ㄔㄣ:琛,陳,-,趁,-|ㄔㄤ:昌,常,廠,唱,-|ㄔㄥ:稱,成,逞,秤,-|ㄔㄨ:出,除,楚,觸,-|ㄔㄨㄛ:戳,-,-,綽,-|ㄔㄨㄞ:-,-,揣,踹,-|ㄔㄨㄟ:吹,垂,-,-,-|ㄔㄨㄢ:穿,船,喘,串,-|ㄔㄨㄣ:春,唇,蠢,-,-|ㄔㄨㄤ:窗,床,闖,創,-|ㄔㄨㄥ:充,蟲,寵,銃,-|" +
+        "ㄕ:師,十,史,是,匙|ㄕㄚ:沙,啥,傻,煞,-|ㄕㄜ:奢,蛇,捨,設,-|ㄕㄞ:篩,-,-,曬,-|ㄕㄟ:-,誰,-,-,-|ㄕㄠ:燒,勺,少,紹,-|ㄕㄡ:收,熟,手,受,-|ㄕㄢ:山,-,閃,善,-|ㄕㄣ:身,神,審,腎,-|ㄕㄤ:商,-,賞,上,裳|ㄕㄥ:生,繩,省,勝,-|ㄕㄨ:書,贖,鼠,樹,-|ㄕㄨㄚ:刷,-,耍,-,-|ㄕㄨㄛ:說,-,-,碩,-|ㄕㄨㄞ:摔,-,甩,帥,-|ㄕㄨㄟ:-,誰,水,睡,-|ㄕㄨㄢ:拴,-,-,涮,-|ㄕㄨㄣ:-,-,吮,順,-|ㄕㄨㄤ:雙,-,爽,-,-|" +
+        "ㄖ:-,-,-,日,-|ㄖㄜ:-,-,惹,熱,-|ㄖㄠ:-,饒,擾,繞,-|ㄖㄡ:-,揉,-,肉,-|ㄖㄢ:-,然,染,-,-|ㄖㄣ:-,人,忍,認,-|ㄖㄤ:-,攘,壤,讓,-|ㄖㄥ:扔,仍,-,-,-|ㄖㄨ:-,如,乳,入,-|ㄖㄨㄛ:-,-,-,弱,-|ㄖㄨㄟ:-,-,蕊,瑞,-|ㄖㄨㄢ:-,-,軟,-,-|ㄖㄨㄣ:-,-,-,潤,-|ㄖㄨㄥ:-,融,冗,-,-|" +
+        "ㄗ:資,-,紫,自,子|ㄗㄚ:紮,雜,-,-,-|ㄗㄜ:-,則,-,仄,-|ㄗㄞ:栽,-,宰,再,-|ㄗㄟ:-,賊,-,-,-|ㄗㄠ:遭,鑿,早,造,-|ㄗㄡ:鄒,-,走,奏,-|ㄗㄢ:簪,咱,-,讚,-|ㄗㄣ:-,-,怎,-,-|ㄗㄤ:髒,-,-,臟,-|ㄗㄥ:增,-,-,贈,-|ㄗㄨ:租,足,組,-,-|ㄗㄨㄛ:-,昨,左,做,-|ㄗㄨㄟ:-,-,嘴,最,-|ㄗㄨㄢ:-,-,纂,鑽,-|ㄗㄨㄣ:尊,-,-,-,-|ㄗㄨㄥ:宗,-,總,粽,-|" +
+        "ㄘ:疵,詞,此,次,-|ㄘㄚ:擦,-,-,-,-|ㄘㄜ:-,-,-,測,-|ㄘㄞ:猜,才,彩,菜,-|ㄘㄠ:操,曹,草,-,-|ㄘㄡ:-,-,-,湊,-|ㄘㄢ:參,殘,慘,燦,-|ㄘㄣ:-,岑,-,-,-|ㄘㄤ:倉,藏,-,-,-|ㄘㄥ:-,層,-,蹭,-|ㄘㄨ:粗,-,-,促,-|ㄘㄨㄛ:搓,-,-,錯,-|ㄘㄨㄟ:催,-,璀,脆,-|ㄘㄨㄢ:-,攢,-,竄,-|ㄘㄨㄣ:村,存,忖,寸,-|ㄘㄨㄥ:聰,從,-,-,-|" +
+        "ㄙ:思,-,死,四,-|ㄙㄚ:撒,-,灑,薩,-|ㄙㄜ:-,-,-,色,-|ㄙㄞ:塞,-,-,賽,-|ㄙㄠ:騷,-,掃,-,-|ㄙㄡ:搜,-,叟,嗽,-|ㄙㄢ:三,-,傘,散,-|ㄙㄣ:森,-,-,-,-|ㄙㄤ:桑,-,嗓,喪,-|ㄙㄥ:僧,-,-,-,-|ㄙㄨ:蘇,俗,-,素,-|ㄙㄨㄛ:縮,-,所,-,-|ㄙㄨㄟ:雖,隨,髓,歲,-|ㄙㄨㄢ:酸,-,-,算,-|ㄙㄨㄣ:孫,-,損,-,-|ㄙㄨㄥ:松,-,聳,送,-|" +
+        "ㄧ:衣,姨,以,意,-|ㄧㄚ:呀,牙,雅,亞,呀|ㄧㄛ:喲,-,-,-,-|ㄧㄝ:耶,爺,也,葉,-|ㄧㄠ:邀,搖,咬,藥,-|ㄧㄡ:優,由,有,又,-|ㄧㄢ:煙,言,眼,燕,-|ㄧㄣ:音,銀,飲,印,-|ㄧㄤ:央,羊,養,樣,-|ㄧㄥ:英,迎,影,硬,-|" +
+        "ㄨ:屋,無,五,物,-|ㄨㄚ:哇,娃,瓦,襪,-|ㄨㄛ:窩,-,我,握,-|ㄨㄞ:歪,-,-,外,-|ㄨㄟ:威,為,偉,位,-|ㄨㄢ:彎,完,晚,萬,-|ㄨㄣ:溫,文,穩,問,-|ㄨㄤ:汪,王,網,望,-|ㄨㄥ:翁,-,-,甕,-|" +
+        "ㄩ:淤,魚,雨,玉,-|ㄩㄝ:約,-,-,月,-|ㄩㄢ:淵,元,遠,院,-|ㄩㄣ:暈,雲,允,運,-|ㄩㄥ:擁,-,永,用,-|" +
+        "ㄦ:-,兒,爾,二,兒|ㄚ:啊,-,-,-,啊|ㄛ:喔,-,-,-,-|ㄜ:-,鵝,-,餓,-|ㄝ:-,-,-,誒,-|ㄞ:哀,癌,矮,愛,-|ㄟ:-,-,-,欸,-|ㄠ:凹,熬,襖,奧,-|ㄡ:歐,-,偶,-,-|ㄢ:安,-,俺,暗,-|ㄣ:恩,-,-,-,-|ㄤ:骯,昂,-,盎,-|ㄥ:鞥,-,-,-,-";
+
+        const ZHUYIN_DICT = {};
+        ZHUYIN_DICT_STR.split('|').forEach(item => {
+            const [key, charsStr] = item.split(':');
+            if (key && charsStr) {
+                // 自動將文字轉成陣列 (如不足 5 個則補齊 '-')
+                let chars = charsStr.includes(',') ? charsStr.split(',') : charsStr.split('');
+                while (chars.length < 5) chars.push('-');
+                ZHUYIN_DICT[key] = chars;
+            }
+        });
+
+        // ================================================================
+        // 【注音符號「呼讀音」對照表】依教育部《國語注音符號手冊》
+        // 用途：單獨點擊一個注音按鈕時，要唸出的音。
+        //
+        // ★ 呼讀音規則（台灣標準）★
+        //   ㄅㄆㄇㄈ → 配「ㄛ」：ㄅㄛ、ㄆㄛ、ㄇㄛ、ㄈㄛ
+        //   ㄉㄊㄋㄌ → 配「ㄜ」：ㄉㄜ、ㄊㄜ、ㄋㄜ、ㄌㄜ
+        //   ㄍㄎㄏ   → 配「ㄜ」：ㄍㄜ、ㄎㄜ、ㄏㄜ
+        //   ㄐㄑㄒ   → 配「ㄧ」：ㄐㄧ、ㄑㄧ、ㄒㄧ
+        //   ㄓㄔㄕㄖ、ㄗㄘㄙ → 本身即成音節（空韻）
+        //   介符與韻符 → 唸本音
+        //
+        // ※ 注意：語音引擎只能唸「國字」，所以下表填的是同音字。
+        //   國語中有少數呼讀音「找不到對應的常用國字」，只能用最接近的字代替，
+        //   已在下方註記，若您在實機測試後想微調，直接改這裡的字即可。
+        // ================================================================
+        const ZHUYIN_SOLO = {
+            // --- 聲符 21 個 ---
+            'ㄅ': '玻',   // ㄅㄛ
+            'ㄆ': '坡',   // ㄆㄛ
+            'ㄇ': '摸',   // ㄇㄛ
+            'ㄈ': '佛',   // ㄈㄛ（國語無「ㄈㄛ一聲」的字，以二聲「佛」代替）
+            'ㄉ': '德',   // ㄉㄜ（國語無「ㄉㄜ一聲」的字，以二聲「德」代替）
+            'ㄊ': '特',   // ㄊㄜ（國語無「ㄊㄜ一聲」的字，以四聲「特」代替）
+            'ㄋ': '呢',   // ㄋㄜ（國語無「ㄋㄜ一聲」的字，以輕聲「呢」代替）
+            'ㄌ': '勒',   // ㄌㄜ（國語無「ㄌㄜ一聲」的字，以四聲「勒」代替）
+            'ㄍ': '哥',   // ㄍㄜ
+            'ㄎ': '科',   // ㄎㄜ
+            'ㄏ': '喝',   // ㄏㄜ
+            'ㄐ': '機',   // ㄐㄧ
+            'ㄑ': '七',   // ㄑㄧ
+            'ㄒ': '西',   // ㄒㄧ
+            'ㄓ': '知',   // ㄓ
+            'ㄔ': '吃',   // ㄔ
+            'ㄕ': '詩',   // ㄕ
+            'ㄖ': '日',   // ㄖ（國語「ㄖ」只有四聲，故唸「日」）
+            'ㄗ': '資',   // ㄗ
+            'ㄘ': '疵',   // ㄘ
+            'ㄙ': '思',   // ㄙ
+            // --- 介符 3 個 ---
+            'ㄧ': '衣',   // ㄧ
+            'ㄨ': '烏',   // ㄨ
+            'ㄩ': '淤',   // ㄩ
+            // --- 韻符 13 個 ---
+            'ㄚ': '啊',   // ㄚ
+            'ㄛ': '喔',   // ㄛ
+            'ㄜ': '鵝',   // ㄜ（國語無「ㄜ一聲」的常用字，以二聲「鵝」代替）
+            'ㄝ': '耶',   // ㄝ（單用「ㄝ」無常用字，以「耶」代替）
+            'ㄞ': '哀',   // ㄞ
+            'ㄟ': '欸',   // ㄟ
+            'ㄠ': '凹',   // ㄠ
+            'ㄡ': '歐',   // ㄡ
+            'ㄢ': '安',   // ㄢ
+            'ㄣ': '恩',   // ㄣ
+            'ㄤ': '骯',   // ㄤ
+            'ㄥ': '鞥',   // ㄥ（此為字典中唯一的「ㄥ」單字，部分語音引擎可能唸不出來）
+            'ㄦ': '兒'    // ㄦ
+        };
+
+        // 每個符號「應該唸成什麼」以及可以替換的同音字候選。
+        // 給設定介面用：讓使用者知道每個符號應該唸成什麼音。
+        const SOLO_INFO = {
+            'ㄅ': ['ㄅㄛ', ['玻','波','撥']],   'ㄆ': ['ㄆㄛ', ['坡','潑']],
+            'ㄇ': ['ㄇㄛ', ['摸','摩']],        'ㄈ': ['ㄈㄛ', ['佛']],
+            'ㄉ': ['ㄉㄜ', ['德','得','的']],   'ㄊ': ['ㄊㄜ', ['特']],
+            'ㄋ': ['ㄋㄜ', ['呢','訥']],        'ㄌ': ['ㄌㄜ', ['勒','了','樂']],
+            'ㄍ': ['ㄍㄜ', ['哥','歌','割']],   'ㄎ': ['ㄎㄜ', ['科','顆','棵']],
+            'ㄏ': ['ㄏㄜ', ['喝','呵']],        'ㄐ': ['ㄐㄧ', ['機','基','雞']],
+            'ㄑ': ['ㄑㄧ', ['七','妻','期']],   'ㄒ': ['ㄒㄧ', ['西','吸','希']],
+            'ㄓ': ['ㄓ',  ['知','之','隻']],   'ㄔ': ['ㄔ',  ['吃','痴']],
+            'ㄕ': ['ㄕ',  ['詩','濕','師']],   'ㄖ': ['ㄖ',  ['日']],
+            'ㄗ': ['ㄗ',  ['資','姿','滋']],   'ㄘ': ['ㄘ',  ['疵','呲']],
+            'ㄙ': ['ㄙ',  ['思','私','斯']],   'ㄧ': ['ㄧ',  ['衣','依','醫']],
+            'ㄨ': ['ㄨ',  ['烏','屋','污']],   'ㄩ': ['ㄩ',  ['淤','迂','於']],
+            'ㄚ': ['ㄚ',  ['啊','阿']],        'ㄛ': ['ㄛ',  ['喔','噢','哦']],
+            'ㄜ': ['ㄜ',  ['鵝','額','婀']],   'ㄝ': ['ㄝ',  ['耶','欸']],
+            'ㄞ': ['ㄞ',  ['哀','埃','挨']],   'ㄟ': ['ㄟ',  ['欸','誒']],
+            'ㄠ': ['ㄠ',  ['凹','熬']],        'ㄡ': ['ㄡ',  ['歐','鷗']],
+            'ㄢ': ['ㄢ',  ['安','庵','鞍']],   'ㄣ': ['ㄣ',  ['恩']],
+            'ㄤ': ['ㄤ',  ['骯','昂']],        'ㄥ': ['ㄥ',  ['鞥']],
+            'ㄦ': ['ㄦ',  ['兒','而','耳']],
+        };
+
+        // ================================================================
+        // 【自錄語音檔（選用）】
+        // 語音引擎只會唸「國字」，但國語裡沒有「ㄅㄜ」這種音節，
+        // 所以 ㄅㄆㄇㄈ 這幾個聲符的呼讀音，TTS 永遠只能唸成 ㄅㄛ、ㄆㄛ…。
+        // 想要完全正確、而且每支手機都一樣的唸法，唯一的辦法是自己錄音。
+        //
+        // 用法：在 index.html 旁邊建一個 audio 資料夾，放進下表命名的 mp3。
+        //   有放的符號就用您錄的聲音，沒放的自動退回語音引擎，兩者可以並存。
+        // ================================================================
+        // ================================================================
+        // 【使用者自己的錄音】存在這台裝置的瀏覽器資料庫裡
+        //   分享出去的人沒辦法編輯網站上的 audio 資料夾，
+        //   所以必須讓他們直接在網頁裡錄音或匯入音檔。
+        //   播放優先序：自己錄的 → 網站附的音檔 → 手機語音引擎
+        // ================================================================
+        const VOICE_DB = 'aac-voice';
+        const VOICE_STORE = 'clips';
+        const USER_AUDIO = {};   // 檔名 → 可播放的網址（開啟時載入）
+
+        const openVoiceDB = () => new Promise((resolve, reject) => {
+            try {
+                const req = indexedDB.open(VOICE_DB, 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains(VOICE_STORE)) {
+                        req.result.createObjectStore(VOICE_STORE);
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            } catch (e) { reject(e); }
+        });
+
+        const voicePut = async (key, blob) => {
+            const db = await openVoiceDB();
+            return new Promise((res, rej) => {
+                const tx = db.transaction(VOICE_STORE, 'readwrite');
+                tx.objectStore(VOICE_STORE).put(blob, key);
+                tx.oncomplete = () => res(true);
+                tx.onerror = () => rej(tx.error);
+            });
+        };
+
+        const voiceDel = async (key) => {
+            const db = await openVoiceDB();
+            return new Promise((res) => {
+                const tx = db.transaction(VOICE_STORE, 'readwrite');
+                tx.objectStore(VOICE_STORE).delete(key);
+                tx.oncomplete = () => res(true);
+                tx.onerror = () => res(false);
+            });
+        };
+
+        const voiceClearAll = async () => {
+            const db = await openVoiceDB();
+            return new Promise((res) => {
+                const tx = db.transaction(VOICE_STORE, 'readwrite');
+                tx.objectStore(VOICE_STORE).clear();
+                tx.oncomplete = () => res(true);
+                tx.onerror = () => res(false);
+            });
+        };
+
+        const voiceLoadAll = async () => {
+            const db = await openVoiceDB();
+            return new Promise((res) => {
+                const out = {};
+                const tx = db.transaction(VOICE_STORE, 'readonly');
+                const store = tx.objectStore(VOICE_STORE);
+                const cur = store.openCursor();
+                cur.onsuccess = (e) => {
+                    const c = e.target.result;
+                    if (c) { out[c.key] = c.value; c.continue(); }
+                    else res(out);
+                };
+                cur.onerror = () => res(out);
+            });
+        };
+
+        // 錄好的聲音自動裁掉前後空白、音量拉齊、轉成體積小的 wav
+        const tidyRecording = async (blob) => {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+            const ac = new AC();
+            const buf = await ac.decodeAudioData(await blob.arrayBuffer());
+            ac.close && ac.close();
+            const src = buf.getChannelData(0);
+            let peak = 0;
+            for (let i = 0; i < src.length; i++) { const v = Math.abs(src[i]); if (v > peak) peak = v; }
+            if (peak < 0.004) throw new Error('太小聲');
+            const thr = peak * 0.06;
+            let a = 0, b = src.length - 1;
+            while (a < src.length && Math.abs(src[a]) < thr) a++;
+            while (b > a && Math.abs(src[b]) < thr) b--;
+            const pad = Math.round(buf.sampleRate * 0.04);
+            a = Math.max(0, a - pad); b = Math.min(src.length - 1, b + pad);
+            const len = b - a + 1, gain = 0.92 / peak;
+            const tmpCtx = new OAC(1, len, buf.sampleRate);
+            const tmp = tmpCtx.createBuffer(1, len, buf.sampleRate);
+            const dst = tmp.getChannelData(0);
+            for (let i = 0; i < len; i++) dst[i] = src[a + i] * gain;
+            const fade = Math.min(Math.round(buf.sampleRate * 0.008), Math.floor(len / 2));
+            for (let i = 0; i < fade; i++) { dst[i] *= i / fade; dst[len - 1 - i] *= i / fade; }
+            const RATE = 24000;
+            const off = new OAC(1, Math.max(1, Math.round(len * RATE / buf.sampleRate)), RATE);
+            const node = off.createBufferSource();
+            node.buffer = tmp; node.connect(off.destination); node.start();
+            const out = await off.startRendering();
+            const d = out.getChannelData(0), n = d.length;
+            const ab = new ArrayBuffer(44 + n * 2), v = new DataView(ab);
+            const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+            str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+            v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+            v.setUint32(24, RATE, true); v.setUint32(28, RATE * 2, true);
+            v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+            str(36, 'data'); v.setUint32(40, n * 2, true);
+            for (let i = 0; i < n; i++) {
+                let x = Math.max(-1, Math.min(1, d[i]));
+                v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7FFF, true);
+            }
+            return new Blob([ab], { type: 'audio/wav' });
+        };
+
+        const AUDIO_DIR = './audio/';
+        const ZHUYIN_AUDIO_NAME = {
+            'ㄅ':'b',  'ㄆ':'p',  'ㄇ':'m',  'ㄈ':'f',
+            'ㄉ':'d',  'ㄊ':'t',  'ㄋ':'n',  'ㄌ':'l',
+            'ㄍ':'g',  'ㄎ':'k',  'ㄏ':'h',
+            'ㄐ':'j',  'ㄑ':'q',  'ㄒ':'x',
+            'ㄓ':'zh', 'ㄔ':'ch', 'ㄕ':'sh', 'ㄖ':'r',
+            'ㄗ':'z',  'ㄘ':'c',  'ㄙ':'s',
+            'ㄧ':'i',  'ㄨ':'u',  'ㄩ':'v',
+            'ㄚ':'a',  'ㄛ':'o',  'ㄜ':'e',  'ㄝ':'eh',
+            'ㄞ':'ai', 'ㄟ':'ei', 'ㄠ':'ao', 'ㄡ':'ou',
+            'ㄢ':'an', 'ㄣ':'en', 'ㄤ':'ang','ㄥ':'eng', 'ㄦ':'er'
+        };
+        const audioMissing = {};   // 記住找不到的檔案，不要每次都重試
+        const audioFound = {};     // 記住找得到的檔案，設定區會顯示狀態
+
+        const AUDIO_EXTS = ['.wav', '.mp3', '.m4a', '.ogg'];
+
+        const tryOneAudio = (url) => new Promise((resolve) => {
+            try {
+                const a = new Audio(url);
+                let done = false;
+                const finish = (ok) => { if (done) return; done = true; resolve(ok); };
+                a.addEventListener('playing', () => finish(true));
+                a.addEventListener('error', () => finish(false));
+                const pr = a.play();
+                if (pr && pr.catch) pr.catch(() => finish(false));
+                setTimeout(() => finish(false), 1200);
+            } catch (e) { resolve(false); }
+        });
+
+        // 這個符號現在到底有沒有可播的音檔？（不發出任何請求，純查表）
+        // 讓按鍵當下能「立刻」決定要走音檔還是語音引擎，不必先等網路。
+        const hasClip = (sym) => {
+            const name = ZHUYIN_AUDIO_NAME[sym];
+            if (!name) return false;
+            return !!USER_AUDIO[name] || !!audioFound[name];
+        };
+
+        // 網頁開啟時先查一次網站上有哪些音檔，結果記在 audioFound。
+        // 用 HEAD 請求，不會真的下載，也不會卡住畫面。
+        // 查一個符號有沒有對應的音檔。
+        // ※ 一定要先問離線快取、而且不能用 HEAD 查詢：
+        //    離線快取只認得一般的下載請求，HEAD 查不到東西，
+        //    會讓離線時所有音檔都被誤判成「不存在」而退回手機語音。
+        const probeOne = async (nm) => {
+            for (const ext of AUDIO_EXTS) {
+                const url = AUDIO_DIR + nm + ext;
+                // 1. 先問離線快取（沒網路時這是唯一有效的來源）
+                try {
+                    if (window.caches) {
+                        const hit = await caches.match(url, { ignoreSearch: true });
+                        if (hit) { audioFound[nm] = ext; return true; }
+                    }
+                } catch (e) { /* 快取不可用就往下走 */ }
+                // 2. 再問網路（順便讓它被存進快取）
+                try {
+                    const r = await fetch(url);
+                    if (r && r.ok) { audioFound[nm] = ext; return true; }
+                } catch (e) { /* 離線或檔案不存在 */ }
+            }
+            audioMissing[nm] = true;
+            return false;
+        };
+
+        const scanSiteAudio = async () => {
+            const names = Object.values(ZHUYIN_AUDIO_NAME);
+            // 先探一個。沒有的話代表根本沒放 audio 資料夾，
+            // 就不必再送出上百個注定失敗的請求（手機上會明顯拖慢）。
+            // 先探一個。找不到而且「目前有網路」才判定整個資料夾不存在——
+            // 離線時探測失敗可能只是暫時抓不到，不能就此認定沒有音檔。
+            const first = names[0];
+            if (!audioFound[first] && !audioMissing[first]) {
+                const ok = await probeOne(first);
+                if (!ok && navigator.onLine !== false) {
+                    names.forEach(nm => { audioMissing[nm] = true; });
+                    return;
+                }
+            } else if (audioMissing[first] && !audioFound[first]) {
+                return;
+            }
+            await Promise.all(names.map(nm =>
+                (audioFound[nm] || audioMissing[nm]) ? Promise.resolve() : probeOne(nm)
+            ));
+        };
+
+        // 網站音檔取出後轉成本機網址，之後重播不必再經過網路或 Service Worker。
+        const SITE_AUDIO_URL = {};
+
+        const resolveSiteAudio = async (name, ext) => {
+            if (SITE_AUDIO_URL[name]) return SITE_AUDIO_URL[name];
+            const url = AUDIO_DIR + name + ext;
+            // 先從離線快取拿，拿不到再從網路拿；兩者都取「實際內容」，
+            // 這樣離線時 <audio> 一定播得出來，不必依賴瀏覽器自己去查快取。
+            try {
+                let res = null;
+                if (window.caches) res = await caches.match(url, { ignoreSearch: true });
+                if (!res) res = await fetch(url);
+                if (res && res.ok) {
+                    const blob = await res.blob();
+                    if (blob && blob.size > 0) {
+                        SITE_AUDIO_URL[name] = URL.createObjectURL(blob);
+                        return SITE_AUDIO_URL[name];
+                    }
+                }
+            } catch (e) { /* 取不到就回傳空值 */ }
+            return null;
+        };
+
+        const playZhuyinAudio = async (sym) => {
+            const name = ZHUYIN_AUDIO_NAME[sym];
+            if (!name) return false;
+            // 1. 使用者自己錄的（存在這台裝置裡）
+            if (USER_AUDIO[name] && await tryOneAudio(USER_AUDIO[name])) return true;
+            // 2. 網站附的音檔（離線也適用）
+            if (audioMissing[name]) return false;
+            const exts = audioFound[name] ? [audioFound[name]] : AUDIO_EXTS;
+            for (const ext of exts) {
+                const local = await resolveSiteAudio(name, ext);
+                if (local && await tryOneAudio(local)) {
+                    audioFound[name] = ext;
+                    return true;
+                }
+            }
+            audioMissing[name] = true;
+            return false;
+        };
+
+        // 使用者在「注音的發音」裡自訂的呼讀音用字（存在裝置裡）。
+        // 因為 Google、Android 各廠牌、iPhone / iPad 的語音引擎唸法不完全一樣，
+        // 沒有任何一組固定的字能在所有手機上都唸對，所以開放讓使用者自己微調。
+        const SOLO_OVERRIDE = {};
+        const getSoloChar = (sym) => SOLO_OVERRIDE[sym] || ZHUYIN_SOLO[sym];
+
+        // 少數「整個音節」需要特別指定唸法時，寫在這裡（會蓋過上面的字典）
+        const ZHUYIN_SYLLABLE_FIX = {
+            // 例： 'ㄉㄠˇ': '島',
+        };
+
+        const getHanziFromZhuyin = (zhuyinStr) => {
+            if (!zhuyinStr) return '';
+            // 1. 整個音節的特別指定
+            if (ZHUYIN_SYLLABLE_FIX[zhuyinStr]) return ZHUYIN_SYLLABLE_FIX[zhuyinStr];
+            // 2. 單一注音符號 → 唸呼讀音
+            if (getSoloChar(zhuyinStr)) return getSoloChar(zhuyinStr);
+
+            const base = zhuyinStr.replace(/[一聲ˊˇˋ˙]/g, '');
+            const toneMatch = zhuyinStr.match(/[一聲ˊˇˋ˙]/);
+            const tone = toneMatch ? toneMatch[0] : '一聲';
+            const tones = ['一聲', 'ˊ', 'ˇ', 'ˋ', '˙'];
+            let toneIndex = tones.indexOf(tone);
+            if (toneIndex === -1) toneIndex = 0;
+
+            // 3. 回傳對應的國字；若字典標示 '-' 代表無此音，退回單符號呼讀音
+            if (ZHUYIN_DICT[base] && ZHUYIN_DICT[base].length >= 5) {
+                const mappedChar = ZHUYIN_DICT[base][toneIndex];
+                if (mappedChar && mappedChar !== '-') return mappedChar;
+            }
+            if (getSoloChar(base)) return getSoloChar(base);
+            return zhuyinStr;
+        };
+
+        const JP_DAKUTEN = {
+        'か':'が', 'き':'ぎ', 'く':'ぐ', 'け':'げ', 'こ':'ご',
+        'さ':'ざ', 'し':'じ', 'す':'ず', 'せ':'ぜ', 'そ':'ぞ',
+        'た':'だ', 'ち':'ぢ', 'つ':'づ', 'て':'で', 'と':'ど',
+        'は':'ば', 'ひ':'び', 'ふ':'ぶ', 'へ':'べ', 'ほ':'ぼ',
+        'が':'か', 'ぎ':'き', 'ぐ':'く', 'げ':'け', 'ご':'こ',
+        'ざ':'さ', 'じ':'し', 'ず':'す', 'ぜ':'せ', 'ぞ':'そ',
+        'だ':'た', 'ぢ':'ち', 'づ':'つ', 'で':'て', 'ど':'と',
+        'ば':'ぱ', 'び':'ぴ', 'ぶ':'ぷ', 'べ':'ぺ', 'ぼ':'ぽ',
+        'ぱ':'は', 'ぴ':'ひ', 'ぷ':'ふ', 'ぺ':'へ', 'ぽ':'ほ'
+        };
+        const JP_SMALL = {
+        'あ':'ぁ', 'い':'ぃ', 'う':'ぅ', 'え':'ぇ', 'お':'ぉ',
+        'や':'ゃ', 'ゆ':'ゅ', 'よ':'ょ', 'つ':'っ', 'わ':'ゎ',
+        'ぁ':'あ', 'ぃ':'い', 'ぅ':'う', 'ぇ':'え', 'ぉ':'お',
+        'ゃ':'や', 'ゅ':'ゆ', 'ょ':'よ', 'っ':'つ', 'ゎ':'わ'
+        };
+
+        const KOR_C = ['ㅂ','ㅈ','ㄷ','ㄱ','ㅅ','ㅁ','ㄴ','ㅇ','ㄹ','ㅎ','ㅋ','ㅌ','ㅊ','ㅍ'];
+        const KOR_V = ['ㅛ','ㅕ','ㅑ','ㅐ','ㅔ','ㅗ','ㅓ','ㅏ','ㅣ','ㅠ','ㅜ','ㅡ'];
+        const K_CHO_MAP = {'ㄱ':0, 'ㄴ':2, 'ㄷ':3, 'ㄹ':5, 'ㅁ':6, 'ㅂ':7, 'ㅅ':9, 'ㅇ':11, 'ㅈ':12, 'ㅊ':14, 'ㅋ':15, 'ㅌ':16, 'ㅍ':17, 'ㅎ':18};
+        const K_JUNG_MAP = {'ㅏ':0, 'ㅐ':1, 'ㅑ':2, 'ㅓ':4, 'ㅔ':5, 'ㅕ':6, 'ㅗ':8, 'ㅛ':12, 'ㅜ':13, 'ㅠ':17, 'ㅡ':18, 'ㅣ':20};
+        const K_JONG_MAP = {'ㄱ':1, 'ㄴ':4, 'ㄷ':7, 'ㄹ':8, 'ㅁ':16, 'ㅂ':17, 'ㅅ':19, 'ㅇ':21, 'ㅈ':22, 'ㅊ':23, 'ㅋ':24, 'ㅌ':25, 'ㅍ':26, 'ㅎ':27};
+
+        const getHangulFromJamo = (jamoStr) => {
+        if (!jamoStr) return '';
+        if (jamoStr.length >= 2) {
+            const cho = K_CHO_MAP[jamoStr[0]];
+            const jung = K_JUNG_MAP[jamoStr[1]];
+            if (cho !== undefined && jung !== undefined) {
+                let jong = 0;
+                if (jamoStr.length === 3) {
+                    jong = K_JONG_MAP[jamoStr[2]] || 0;
+                }
+                const unicode = 0xAC00 + (cho * 588) + (jung * 28) + jong;
+                return String.fromCharCode(unicode);
+            }
+        }
+        return jamoStr; 
+        };
+
+        const getFilteredVoices = (langPrefix, voiceList) => {
+        if (!voiceList) return [];
+        if (langPrefix === 'zh') return voiceList.filter(v => v.lang.toLowerCase().includes('zh') || v.lang.toLowerCase().includes('cmn'));
+        return voiceList.filter(v => v.lang.toLowerCase().startsWith(langPrefix));
+        };
+
+
+        // ================================================================
+        // 【裝置偵測】決定要給使用者看哪一種「把溝通板放到桌面」的說明
+        //   android / desktop → 可以裝成離線 APP（會出現在應用程式清單）
+        //   ios               → 只能用 Safari 的「加入主畫面」
+        // ================================================================
+        const detectPlatform = () => {
+            const ua = navigator.userAgent || '';
+            // iPadOS 13 以後會偽裝成 Mac，要用觸控點數再判斷一次
+            const isIPadOS = /Mac/.test(navigator.platform || '') && navigator.maxTouchPoints > 1;
+            const isIOS = /iPad|iPhone|iPod/.test(ua) || isIPadOS;
+            const isAndroid = /Android/i.test(ua);
+
+            let browser = 'other';
+            if (isIOS) {
+                if (/CriOS/i.test(ua)) browser = 'ios-chrome';
+                else if (/FxiOS/i.test(ua)) browser = 'ios-firefox';
+                else if (/EdgiOS/i.test(ua)) browser = 'ios-edge';
+                else browser = 'ios-safari';
+            } else if (/SamsungBrowser/i.test(ua)) browser = 'samsung';
+            else if (/Edg\//i.test(ua)) browser = 'edge';
+            else if (/Firefox/i.test(ua)) browser = 'firefox';
+            else if (/Chrome/i.test(ua)) browser = 'chrome';
+            else if (/Safari/i.test(ua)) browser = 'safari';
+
+            return {
+                os: isIOS ? 'ios' : (isAndroid ? 'android' : 'desktop'),
+                browser,
+                canInstallApp: !isIOS   // 非 Apple 行動裝置都可以裝成離線 APP
+            };
+        };
+        const PLATFORM = detectPlatform();
+
+        // 測試發音用的固定句子。畫面上會同時顯示這句話，
+        // 家長才知道「應該聽到什麼」才算正常——只寫「按這裡測試」是不夠的。
+        const VOICE_TEST_TEXT = '你好，我可以說話了';
+
+        // 各瀏覽器「手動安裝」的步驟（當瀏覽器沒有自動跳出安裝提示時使用）
+        // 各瀏覽器「手動安裝」步驟。重點：要找的是有「安裝」兩個字的項目，
+        // 只有「加到主畫面」的話做出來通常只是捷徑（書籤），不會進應用程式清單。
+        const MANUAL_STEPS = {
+            samsung:  ['點右下角的「☰」選單', '選「新增網頁至」，再選「主螢幕」'],
+            firefox:  ['點右上角的「⋮」選單', '找有「安裝」兩個字的項目'],
+            edge:     ['點右上角的「⋮」選單', '選「應用程式」，再選「安裝此網站」'],
+            chrome:   ['點右上角的「⋮」選單', '選「安裝並建立捷徑」', '⚠️ 這一步最重要：要選「安裝」，不要選「建立捷徑」'],
+            other:    ['打開瀏覽器右上角的選單', '找有「安裝」兩個字的項目'],
+        };
+
+        // 步驟清單：用「第 N 步」＋向下箭頭，避免被誤看成兩個並列的選項
+        const StepList = ({ steps, tone }) => (
+            <div className="bg-white rounded-xl p-3 border border-gray-200">
+                {steps.map((t, i) => (
+                    <React.Fragment key={i}>
+                        {i > 0 && <div className="text-center leading-none py-1" style={{color: tone}}>↓</div>}
+                        <div className="flex gap-2 items-start">
+                            <span className="shrink-0 px-2 py-1 rounded-md text-white text-xs font-bold whitespace-nowrap" style={{background: tone}}>第 {i + 1} 步</span>
+                            <span className="pt-1 font-bold text-gray-800 leading-snug">{t}</span>
+                        </div>
+                    </React.Fragment>
+                ))}
+            </div>
+        );
+
+        // --- 安裝說明卡片（開場畫面與設定區共用） ---
+        const InstallGuide = ({ isInstalled, isStandalone, installPrompt, isInstalling, onInstall, compact }) => {
+            const T = compact
+                ? { box:'p-3 rounded-xl', h:'text-sm', p:'text-xs', btn:'py-2.5 text-sm', step:'text-xs' }
+                : { box:'p-5 rounded-2xl', h:'text-lg', p:'text-sm', btn:'py-3.5 text-base', step:'text-base' };
+
+            // 狀況 A1：現在就是從桌面圖示開啟的
+            if (isStandalone) {
+                return (
+                    <div className={`bg-green-50 border-2 border-green-400 ${T.box} text-center`}>
+                        <p className={`font-black text-green-800 ${T.h}`}>✅ 已經裝好了！</p>
+                        <p className={`text-green-700 mt-1 ${T.p}`}>您現在就是從桌面的圖示打開的，沒有網路也能用。</p>
+                    </div>
+                );
+            }
+
+            // 狀況 A2：裝好了，但現在還是在瀏覽器裡看
+            if (isInstalled) {
+                return (
+                    <div className={`bg-green-50 border-2 border-green-500 ${T.box}`}>
+                        <p className={`font-black text-green-800 mb-1 ${T.h}`}>✅ 安裝完成！</p>
+                        <p className={`text-green-800 ${T.p}`}>
+                            {PLATFORM.os === 'android'
+                                ? <>接下來請<strong>離開瀏覽器</strong>，到手機的<strong className="text-green-900">「應用程式」清單</strong>（把桌面往上滑，所有 APP 都在那裡）找到<strong>「注音溝通板」</strong>並打開。<br/><span className="text-green-700">從那裡打開才是完整的 APP 模式，沒有網址列、也不需要網路。</span></>
+                                : <>接下來請從<strong>桌面或應用程式清單</strong>找到「注音溝通板」打開，那才是完整的 APP 模式。</>}
+                        </p>
+                    </div>
+                );
+            }
+
+            // 狀況 B：Android／電腦，而且瀏覽器已經準備好一鍵安裝
+            if (PLATFORM.canInstallApp && installPrompt) {
+                return (
+                    <div className={`bg-blue-50 border-2 border-blue-400 ${T.box}`}>
+                        <p className={`font-black text-blue-900 mb-1 ${T.h}`}>把溝通板裝到這台裝置</p>
+                        <p className={`text-blue-700 mb-3 ${T.p}`}>裝好以後會出現在應用程式清單裡，<strong>沒有網路也能打開</strong>。</p>
+                        <button
+                            onClick={onInstall}
+                            disabled={isInstalling}
+                            className={`w-full bg-blue-600 hover:bg-blue-700 text-white font-black ${T.btn} rounded-xl shadow-md active:scale-95 transition-all flex items-center justify-center gap-2`}
+                        >
+                            {isInstalling
+                                ? <><div className="w-5 h-5 border-4 border-white/30 border-t-white rounded-full animate-spin"></div> 安裝中，請稍候...</>
+                                : <>⬇️ 按這裡安裝</>}
+                        </button>
+                    </div>
+                );
+            }
+
+            // 開場畫面版面有限，手動步驟太長會擠爆。這裡只給一句指引，
+            // 完整步驟放在設定區第 1 項（空間充足、也是他們回頭會找的地方）。
+            if (compact && !isStandalone && !isInstalled && !installPrompt) {
+                return (
+                    <div className={`bg-blue-50 border-2 border-blue-400 ${T.box}`}>
+                        <p className={`font-black text-blue-900 mb-1 ${T.h}`}>想裝成 APP 放在桌面？</p>
+                        <p className={`text-blue-800 ${T.p}`}>
+                            按右下角的「<strong>設定</strong>」，第 <strong>1</strong> 項就是完整的安裝步驟，
+                            會依照您的手機給對應做法。
+                        </p>
+                    </div>
+                );
+            }
+
+            // 狀況 C：電腦版 Safari / Firefox 不支援安裝成 APP → 建議換瀏覽器
+            if (PLATFORM.os === 'desktop' && (PLATFORM.browser === 'safari' || PLATFORM.browser === 'firefox')) {
+                return (
+                    <div className={`bg-amber-50 border-2 border-amber-400 ${T.box}`}>
+                        <p className={`font-black text-amber-900 mb-1 ${T.h}`}>這個瀏覽器沒辦法裝成離線程式</p>
+                        <p className={`text-amber-800 ${T.p}`}>
+                            請改用 <strong>Chrome</strong> 或 <strong>Edge</strong> 打開這個網頁，就會出現安裝按鈕。<br/>
+                            <span className="text-amber-700">（Mac 的 Safari 也可以點網址列旁的「分享」→「加入 Dock」）</span>
+                        </p>
+                    </div>
+                );
+            }
+
+            // 狀況 D：Android／電腦，但瀏覽器沒跳出安裝提示 → 給手動步驟
+            if (PLATFORM.canInstallApp) {
+                const steps = MANUAL_STEPS[PLATFORM.browser] || MANUAL_STEPS.other;
+                return (
+                    <div className={`bg-blue-50 border-2 border-blue-400 ${T.box}`}>
+                        <p className={`font-black text-blue-900 mb-1 ${T.h}`}>把溝通板裝到這台裝置</p>
+                        <p className={`text-blue-700 mb-2 ${T.p}`}>照著順序做完這 {steps.length} 個步驟：</p>
+                        <StepList steps={steps} tone="#185FA5" />
+                        <p className={`mt-2 bg-amber-50 border border-amber-300 rounded-lg p-2 text-amber-900 leading-snug ${T.p}`}>
+                            ⚠️ 最後會跳出兩個選項，<strong>一定要選「安裝」</strong>。
+                            選「建立捷徑」的話，只會在桌面放一個網頁捷徑，<strong>不會</strong>出現在應用程式清單裡，
+                            開起來也還是像在開網頁。
+                        </p>
+                    </div>
+                );
+            }
+
+            // 狀況 E：iPhone / iPad，但不是用 Safari 開的 → 先請他換 Safari
+            if (PLATFORM.browser !== 'ios-safari') {
+                return (
+                    <div className={`bg-amber-50 border-2 border-amber-400 ${T.box}`}>
+                        <p className={`font-black text-amber-900 mb-1 ${T.h}`}>請改用「Safari」打開這個網頁</p>
+                        <p className={`text-amber-800 ${T.p}`}>
+                            iPhone、iPad 只有 Safari 可以把網頁放到桌面。<br/>
+                            請複製網址，用 Safari 重新打開一次，再回到這裡。
+                        </p>
+                    </div>
+                );
+            }
+
+            // 狀況 F：iPhone / iPad + Safari
+            return (
+                <div className={`bg-slate-50 border-2 border-slate-400 ${T.box}`}>
+                    <p className={`font-black text-slate-800 mb-1 ${T.h}`}>把溝通板放到桌面</p>
+                    <p className={`text-slate-600 mb-2 ${T.p}`}>照著順序做完這 3 個步驟，桌面就會出現圖示，沒有網路也能打開：</p>
+                    <StepList tone="#444441" steps={[
+                        '點畫面最下面的「分享」圖示（方框往上箭頭 ↑）',
+                        '往下滑，點「加入主畫面」',
+                        '點右上角的「新增」'
+                    ]} />
+                </div>
+            );
+        };
+
+        const ZHUYIN_CATS = {
+        C: ['ㄅ', 'ㄆ', 'ㄇ', 'ㄈ', 'ㄉ', 'ㄊ', 'ㄋ', 'ㄌ', 'ㄍ', 'ㄎ', 'ㄏ', 'ㄐ', 'ㄑ', 'ㄒ', 'ㄓ', 'ㄔ', 'ㄕ', 'ㄖ', 'ㄗ', 'ㄘ', 'ㄙ'], 
+        M: ['ㄧ', 'ㄨ', 'ㄩ'], 
+        V: ['ㄚ', 'ㄛ', 'ㄜ', 'ㄝ', 'ㄞ', 'ㄟ', 'ㄠ', 'ㄡ', 'ㄢ', 'ㄣ', 'ㄤ', 'ㄥ', 'ㄦ'], 
+        T: ['一聲', 'ˊ', 'ˇ', 'ˋ', '˙'] 
+        };
+
+        const PUNCTUATIONS = ['，', '。', '？'];
+        const PUNCT_NAMES = {'，': '逗號', '。': '句號', '？': '問號'};
+
+        const LANG_SETTINGS = {
+        zhuyin: { label: 'ㄅㄆㄇ', name: '中文', testText: '今天天氣很好', prefix: 'zh' },
+        english: { label: 'ABC', name: '英文', testText: 'This is an apple', prefix: 'en' },
+        number: { label: '123', name: '數字', testText: '123456', prefix: 'zh' },
+        japanese: { label: 'あいう', name: '日文', testText: 'こんにちは', prefix: 'ja' },
+        korean: { label: '가나다', name: '韓文', testText: '안녕하세요', prefix: 'ko' }
+        };
+
+        const KEYBOARD_LAYOUTS = {
+        zhuyin: [
+            ['ㄅ', 'ㄉ', 'ˇ', 'ˋ', 'ㄓ', 'ˊ', '˙', 'ㄚ', 'ㄞ', 'ㄢ', 'ㄦ'],
+            ['ㄆ', 'ㄊ', 'ㄍ', 'ㄐ', 'ㄔ', 'ㄗ', 'ㄧ', 'ㄛ', 'ㄟ', 'ㄣ', '，'],
+            ['ㄇ', 'ㄋ', 'ㄎ', 'ㄑ', 'ㄕ', 'ㄘ', 'ㄨ', 'ㄜ', 'ㄠ', 'ㄤ', '。'],
+            ['ㄈ', 'ㄌ', 'ㄏ', 'ㄒ', 'ㄖ', 'ㄙ', 'ㄩ', 'ㄝ', 'ㄡ', 'ㄥ', '？']
+        ],
+        english: [
+            ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'],
+            ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'],
+            ['Z', 'X', 'C', 'V', 'B', 'N', 'M']
+        ],
+        number: [
+            ['1', '2', '3'],
+            ['4', '5', '6'],
+            ['7', '8', '9'],
+            ['', '0', '']
+        ],
+        japanese: [
+            ['あ', 'か', 'さ', 'た', 'な', 'は', 'ま', 'や', 'ら', 'わ'],
+            ['い', 'き', 'し', 'ち', 'に', 'ひ', 'み', 'ゆ', 'り', 'を'],
+            ['う', 'く', 'す', 'つ', 'ぬ', 'ふ', 'む', 'よ', 'る', 'ん'],
+            ['え', 'け', 'せ', 'て', 'ね', 'へ', 'め', '', 'れ', '小'],
+            ['お', 'こ', 'そ', 'と', 'の', 'ほ', 'も', '', 'ろ', '゛/゜']
+        ],
+        korean: [
+            ['ㅂ', 'ㅈ', 'ㄷ', 'ㄱ', 'ㅅ', 'ㅛ', 'ㅕ', 'ㅑ', 'ㅐ', 'ㅔ'],
+            ['ㅁ', 'ㄴ', 'ㅇ', 'ㄹ', 'ㅎ', 'ㅗ', 'ㅓ', 'ㅏ', 'ㅣ'],
+            ['ㅋ', 'ㅌ', 'ㅊ', 'ㅍ', 'ㅠ', 'ㅜ', 'ㅡ']
+        ]
+        };
+
+        const THEMES = {
+        original: {
+            name: '經典原版 (綠/白)', bg: 'bg-[#e0f7fa]', text: 'text-gray-900', displayBg: 'bg-white',
+            displayBorder: 'border-2 border-[#b2ebf2]', keyBg: 'bg-white', keyText: 'text-gray-900',
+            keyBorder: 'border border-gray-300 shadow-sm', keyActive: 'active:bg-[#b2ebf2] active:scale-95',
+        },
+        highContrast: {
+            name: '高對比 (黑/黃)', bg: 'bg-black', text: 'text-yellow-400', displayBg: 'bg-gray-900',
+            displayBorder: 'border-2 border-yellow-600', keyBg: 'bg-gray-800', keyText: 'text-yellow-300',
+            keyBorder: 'border-2 border-yellow-500', keyActive: 'active:bg-yellow-600 active:text-black active:scale-95',
+        },
+        soft: {
+            name: '柔和 (粉/藍)', bg: 'bg-pink-50', text: 'text-slate-700', displayBg: 'bg-white',
+            displayBorder: 'border-2 border-blue-200', keyBg: 'bg-blue-50', keyText: 'text-slate-800',
+            keyBorder: 'border-2 border-blue-200', keyActive: 'active:bg-blue-200 active:scale-95',
+        }
+        };
+
+        // ================================================================
+        // 【設定記憶】把老師/家長調好的設定存起來，下次打開自動沿用。
+        //   原本只有「開機提示」會被記住，字體、主題、語音引擎等每次都要重設。
+        // ================================================================
+        const SAVE_KEY = 'aac_settings_v1';
+        const readSaved = () => {
+            try { return JSON.parse(localStorage.getItem(SAVE_KEY)) || {}; }
+            catch (e) { return {}; }
+        };
+        const SAVED = readSaved();
+        const saved = (key, fallback) => (SAVED[key] === undefined || SAVED[key] === null) ? fallback : SAVED[key];
+
+        // ================================================================
+        // 【常見問題】依「家長獨自面對時最可能卡住的順序」排列。
+        //   speak = 朗讀用的純文字（不含符號與換行），a = 畫面上顯示的內容。
+        //   要新增題目，直接在這個陣列裡加一筆即可。
+        // ================================================================
+        const FAQ_ITEMS = [
+            {
+                cat: '🔊 聲音問題',
+                color: 'border-red-500',
+                q: '按下去沒有聲音？',
+                speak: '按下去沒有聲音？請依序檢查四件事。第一，把手機的媒體音量調大。注意安卓手機的鈴聲音量和媒體音量是分開的，鈴聲有聲音不代表媒體有聲音。第二，檢查手機側邊的靜音開關有沒有被撥到靜音。第三，如果曾經連過藍牙耳機或藍牙喇叭，聲音可能跑到那邊去了，請把藍牙關掉再試。第四，如果以上都正常還是沒聲音，可能是手機裡沒有中文的發音檔。請到手機的設定，搜尋文字轉語音，把中文語音包下載下來。',
+                a: (
+                    <ol className="list-decimal pl-5 space-y-2 text-gray-600">
+                        <li>把手機的<strong>媒體音量</strong>調大。<span className="text-amber-700">Android 的鈴聲音量和媒體音量是分開的——鈴聲有聲音不代表媒體有聲音。</span></li>
+                        <li>檢查手機側邊的<strong>靜音開關</strong>有沒有被撥到靜音。</li>
+                        <li>如果曾連過<strong>藍牙耳機或喇叭</strong>，聲音可能跑到那邊去了。把藍牙關掉再試一次。</li>
+                        <li>以上都正常還是沒聲音，多半是手機裡沒有中文發音檔。到手機「設定」搜尋<strong>「文字轉語音」</strong>，下載中文語音包。</li>
+                    </ol>
+                )
+            },
+            {
+                cat: '🔊 聲音問題',
+                color: 'border-red-500',
+                q: '有些注音唸起來怪怪的、不像老師教的？',
+                speak: '有些注音唸起來怪怪的怎麼辦？這是正常的，因為溝通板是借用手機本身的語音來唸，而Google、安卓各廠牌、iPhone和iPad的唸法都不完全一樣。請到設定區第七項注音的發音，裡面可以逐一試聽。最有效的做法是用自己的聲音錄下來，因為手機語音能調整的空間有限。另外提醒，按下一個注音符號時聽到的，和拼完一整組按下聲調時聽到的，是兩種不同的唸法，這是正常設計。',
+                a: (
+                    <div className="text-gray-600 space-y-2">
+                        <p>這是正常的。溝通板借用手機本身的語音來唸，而 Google、Android 各廠牌（Samsung、HUAWEI、OPPO…）、iPhone / iPad 的唸法都不完全一樣。</p>
+                        <p>👉 到設定區的「<strong>7️⃣ 注音的發音</strong>」，可以逐一試聽。<strong>最有效的做法是用自己的聲音錄下來</strong>，因為手機語音能調整的空間有限。</p>
+                        <p className="bg-blue-50 border border-blue-200 rounded-lg p-2">
+                            💡 另外：<strong>按單一符號</strong>（例如 ㄅ）和<strong>拼完按聲調</strong>（例如 ㄅㄚˋ）聽到的是兩種不同的音，這是正常設計，不是壞掉。
+                        </p>
+                    </div>
+                )
+            },
+            {
+                cat: '🔊 聲音問題',
+                color: 'border-red-500',
+                q: '聲音的口音怪怪的，或變成外國腔？',
+                speak: '聲音的口音怪怪的怎麼辦？這是手機挑到了別的語音引擎。請到設定區第五項顯示與語音設定，最下面的中文綁定引擎，把它改成台灣的中文語音，通常名稱裡會有繁體中文或台灣的字樣。',
+                a: (
+                    <p className="text-gray-600">
+                        這是手機挑到了別的語音引擎。到設定區「<strong>5️⃣ 顯示與語音設定</strong>」最下方的<strong>中文綁定引擎</strong>，
+                        改成名稱裡有「繁體中文」或「台灣」的那一個。
+                    </p>
+                )
+            },
+            {
+                cat: '📲 安裝與離線',
+                color: 'border-blue-500',
+                q: '怎麼把溝通板放到手機桌面上？',
+                speak: '怎麼把溝通板放到手機桌面上？按右下角的設定按鈕，設定區最上面會自動判斷您的裝置，直接告訴您該按哪裡。安卓手機或電腦會出現一個按這裡安裝的按鈕；如果沒有出現，請用Chrome右上角的三個點選單，選安裝並建立捷徑，接著會跳出兩個選項，一定要選安裝，不要選建立捷徑，因為建立捷徑只會在桌面放一個網頁捷徑，不會變成應用程式。蘋果的iPhone或iPad，請一定要用Safari瀏覽器，點畫面最下面的分享圖示，往下滑點加入主畫面，再點右上角的新增。第一次一定要有網路。',
+                a: (
+                    <div>
+                        <div className="bg-blue-50 border-2 border-blue-300 rounded-xl p-3 mb-3 font-bold text-blue-900">
+                            👉 按右下角的「<strong>設定</strong>」，最上面會自動判斷您的裝置，直接告訴您該按哪裡。
+                        </div>
+                        <ul className="list-disc pl-5 space-y-2 text-gray-600">
+                            <li><strong>🤖 Android／電腦</strong>：會出現「<strong>按這裡安裝</strong>」的按鈕，按下去等幾秒就好。<br/>
+                                <span className="text-gray-500">若沒出現按鈕，請用 Chrome：右上角「⋮」→「安裝並建立捷徑」→ 跳出兩個選項時選「<strong className="text-amber-700">安裝</strong>」。
+                                選「建立捷徑」的話只會在桌面放一個網頁捷徑，不會變成 APP。</span></li>
+                            <li><strong>🍏 iPhone／iPad</strong>：一定要用 <strong>Safari</strong> 開啟 → 點最下面的「分享」→ 往下滑點「<strong>加入主畫面</strong>」→ 右上角「新增」。</li>
+                            <li className="text-amber-700"><strong>💡</strong> 第一次一定要有網路，等看到「準備就緒」再離線使用。</li>
+                        </ul>
+                    </div>
+                )
+            },
+            {
+                cat: '📲 安裝與離線',
+                color: 'border-blue-500',
+                q: '裝好了，但桌面找不到圖示？',
+                speak: '裝好了但桌面找不到圖示怎麼辦？安卓手機安裝完成後，圖示通常不會直接放到桌面，而是放在應用程式清單裡。請把桌面往上滑，打開所有應用程式的頁面，找到注音溝通板，長按就可以把它拖到桌面上。',
+                a: (
+                    <p className="text-gray-600">
+                        Android 安裝完成後，圖示通常<strong>不會直接放到桌面</strong>，而是放在應用程式清單裡。<br/>
+                        👉 把桌面<strong>往上滑</strong>，打開所有 APP 的頁面，找到「注音溝通板」，<strong>長按</strong>就能把它拖到桌面上。
+                    </p>
+                )
+            },
+            {
+                cat: '📲 安裝與離線',
+                color: 'border-blue-500',
+                q: '帶出門沒網路就打不開？',
+                speak: '帶出門沒網路打不開怎麼辦？這通常是因為手機的清理軟體，或不小心清除瀏覽紀錄，把存好的檔案刪掉了。請連上網路重新打開一次，等看到準備就緒的畫面，就可以再離線使用。要避免再發生，請不要用清理軟體清除這個網頁的資料。',
+                a: (
+                    <p className="text-gray-600">
+                        多半是手機的「清理大師」之類的軟體，或不小心清除瀏覽紀錄，把存好的檔案刪掉了。<br/>
+                        👉 連上網路重新打開一次，等看到「<strong>準備就緒</strong>」就恢復了。<br/>
+                        <span className="text-amber-700">要避免再發生：清理手機時，請不要清除這個網頁的資料。</span>
+                    </p>
+                )
+            },
+            {
+                cat: '⌨️ 操作問題',
+                color: 'border-emerald-500',
+                q: '有些注音按鍵是灰色的，按不下去？',
+                speak: '有些注音按鍵是灰色的按不下去，這不是壞掉，是刻意的設計。溝通板會自動把拼不出來的組合鎖住。例如按了ㄅ以後，ㄆ就會變灰色，因為國語沒有ㄅㄆ這種拼法。這樣可以避免孩子拼出不存在的音。如果想重來，按倒退鍵就可以了。',
+                a: (
+                    <p className="text-gray-600">
+                        這不是壞掉，是刻意的設計。溝通板會自動把<strong>拼不出來的組合鎖住</strong>——例如按了 ㄅ 之後 ㄆ 就會變灰，因為國語沒有「ㄅㄆ」這種拼法。<br/>
+                        這樣孩子不會拼出不存在的音。想重來按<strong>倒退</strong>鍵即可。
+                    </p>
+                )
+            },
+            {
+                cat: '⌨️ 操作問題',
+                color: 'border-emerald-500',
+                q: '孩子亂按把設定改掉了，怎麼還原？',
+                speak: '孩子把設定改掉了怎麼還原？到設定區，每一個設定項目旁邊都有恢復預設的按鈕，可以單獨還原那一項。如果想把全部設定一次還原，可以清除這個網頁的資料，但要注意這樣也會把離線檔案一起刪掉，需要連網重新打開一次。建議平常不要把設定區的位置告訴孩子。',
+                a: (
+                    <div className="text-gray-600 space-y-2">
+                        <p>設定區裡每一項旁邊都有「<strong>恢復預設</strong>」按鈕，可以單獨還原那一項，不會影響其他設定。</p>
+                        <p className="text-amber-700">全部一次還原的做法是清除這個網頁的資料，但那樣會連離線檔案一起刪掉，要連網重開一次才會恢復。建議先用單項還原就好。</p>
+                    </div>
+                )
+            },
+            {
+                cat: '⌨️ 操作問題',
+                color: 'border-emerald-500',
+                q: '全螢幕按了沒反應？',
+                speak: '全螢幕按了沒反應怎麼辦？如果您用的是iPhone，Safari瀏覽器本來就不支援網頁全螢幕。解法是把溝通板加到主畫面，之後從桌面的圖示打開，那樣本來就是全螢幕、沒有網址列。iPad、安卓和電腦則可以正常使用全螢幕按鈕。',
+                a: (
+                    <p className="text-gray-600">
+                        <strong>iPhone</strong> 的 Safari 本來就不支援網頁全螢幕。<br/>
+                        👉 解法是把溝通板<strong>加到主畫面</strong>，之後從桌面圖示打開——那樣本來就是全螢幕、沒有網址列。<br/>
+                        <span className="text-gray-500">iPad、Android 和電腦可以正常使用全螢幕按鈕，再按一次可離開。</span>
+                    </p>
+                )
+            },
+            {
+                cat: '🔊 聲音問題',
+                color: 'border-red-500',
+                q: '可以用自己的聲音唸注音嗎？',
+                speak: '可以用自己的聲音唸注音嗎？可以。到設定區第七項注音的發音，按展開三十七個符號，裡面每個注音符號旁邊都有一個錄音按鈕，按下去唸，再按一次停止就錄好了。錄好的聲音只存在這台手機裡，不需要會用電腦，也不用把檔案傳到任何地方。建議先錄ㄅㄆㄇㄈㄖㄛㄜㄝㄟㄞ這幾個，因為這些用國字比較難唸出正確的單音。沒有錄的符號會自動用網站附的音檔或手機語音，幾種來源可以並存。',
+                a: (
+                    <div className="text-gray-600 space-y-2">
+                        <p><strong>可以，直接在網頁裡錄就行</strong>，不需要會用電腦，也不用把檔案傳到哪裡去。</p>
+                        <p>👉 設定區「<strong>7️⃣ 注音的發音</strong>」→ 按「<strong>展開 37 個符號</strong>」→ 每個符號旁邊都有「🎤 錄音」，按下去唸、再按一次停止。</p>
+                        <p className="bg-emerald-50 border border-emerald-300 rounded-lg p-2">
+                            💡 建議先錄 <strong>ㄅ ㄆ ㄇ ㄈ ㄖ ㄛ ㄜ ㄝ ㄟ ㄞ</strong> 這幾個——這些用國字比較難唸出正確的單音。
+                            沒錄的符號會自動用網站附的音檔（若有）或手機語音，幾種來源可以並存。
+                        </p>
+                        <p className="text-gray-500 text-xs">錄音只存在這台手機。換手機的話要重新錄，或用「匯入音檔」把備份放進去。</p>
+                        <p className="bg-blue-50 border border-blue-200 rounded-lg p-2 text-xs text-blue-900 leading-relaxed">
+                            📄 如果這個網站本身已經附了注音音檔，<strong>安裝之後不必做任何事</strong>，
+                            那些音檔會跟著一起存進裝置，沒有網路也照樣用真人發音。
+                        </p>
+                    </div>
+                )
+            },
+            {
+                cat: '🔒 其他',
+                color: 'border-purple-500',
+                q: '打的字會不會被傳到網路上？要收費嗎？',
+                speak: '打的字會不會被傳到網路上？溝通板完全在您的裝置上運作，不需要註冊、沒有帳號、沒有廣告，打的字不會傳到任何地方，也不會被記錄下來。設定只存在這台裝置裡。本工具完全免費。唯一要留意的是手機本身的語音服務，有些高品質語音需要連網才能運作，如果您很在意，可以在手機設定裡下載離線語音包，之後語音也會完全在本機處理。',
+                a: (
+                    <div className="text-gray-600 space-y-2">
+                        <p>溝通板<strong>完全在您的裝置上運作</strong>——不需要註冊、沒有帳號、沒有廣告，打的字不會傳到任何地方，設定也只存在這台裝置裡。本工具<strong>完全免費</strong>。</p>
+                        <p className="bg-gray-50 border border-gray-200 rounded-lg p-2 text-sm">
+                            唯一要留意的是手機本身的語音服務：某些「高品質語音」需要連網才能運作。若您很在意，可在手機設定的「文字轉語音」裡下載<strong>離線語音包</strong>，之後發音也會完全在本機處理。
+                        </p>
+                    </div>
+                )
+            },
+            {
+                cat: '🔒 其他',
+                color: 'border-purple-500',
+                q: '換手機了，設定要重新調嗎？可以分享給別人嗎？',
+                speak: '換手機了設定要重新調嗎？要的。設定是存在裝置裡的，換手機或換瀏覽器都要重新設定一次。建議您把調好的數值抄下來，設定區的字體大小和說話速度都有顯示數字，方便照著設定回去。至於分享，非常歡迎。直接把網址傳給需要的人就可以，本工具免費開放給有需要的家庭以及教育、醫療、長照相關工作者使用。',
+                a: (
+                    <div className="text-gray-600 space-y-2">
+                        <p><strong>換裝置要重新設定。</strong>設定存在裝置裡，換手機、換瀏覽器都會回到預設值。</p>
+                        <p>👉 建議把調好的數值<strong>抄下來</strong>：字體大小和說話速度旁邊都有顯示數字，換裝置時照著設回去就好。</p>
+                        <p className="text-emerald-700"><strong>非常歡迎分享</strong>，直接把網址傳給需要的人即可。本工具免費開放給有需要的家庭，以及教育、醫療、長照等相關工作者使用。</p>
+                    </div>
+                )
+            }
+        ];
+
+        // 設定區底部快捷欄：點一下直接跳到該項設定
+        const SETTING_SHORTCUTS = [
+            { id: 'set-1', n: '1', label: '放到桌面' },
+            { id: 'set-2', n: '2', label: '開啟提示' },
+            { id: 'set-3', n: '3', label: '語言鍵盤' },
+            { id: 'set-4', n: '4', label: '倒退清空' },
+            { id: 'set-5', n: '5', label: '顯示語音' },
+            { id: 'set-6', n: '6', label: '色彩主題' },
+            { id: 'set-7', n: '7', label: '注音發音' },
+            { id: 'set-8', n: '8', label: '關於授權' },
+        ];
+
+        function App() {
+        const [view, setView] = useState('keyboard');
+        const [theme, setTheme] = useState(saved('theme', 'original'));
+        const [language, setLanguage] = useState(saved('language', 'zhuyin'));
+        const [enabledLanguages, setEnabledLanguages] = useState(() => {
+            const v = saved('enabledLanguages', null);
+            return (Array.isArray(v) && v.length > 0) ? v : ['zhuyin', 'english', 'number'];
+        });
+        
+        const [completedInputs, setCompletedInputs] = useState([]);
+        const [currentSyllable, setCurrentSyllable] = useState([]);
+        
+        const [voices, setVoices] = useState([]);
+        const [noVoiceAlert, setNoVoiceAlert] = useState(false);
+        const [voiceChecked, setVoiceChecked] = useState(false);
+        const [voiceSettings, setVoiceSettings] = useState(saved('voiceSettings', { zhuyin: '', english: '', japanese: '', korean: '' }));
+        const [ttsRate, setTtsRate] = useState(saved('ttsRate', 1.0));
+        const [pendingTtsRate, setPendingTtsRate] = useState(saved('ttsRate', 1.0));
+        
+        const [displayFontSize, setDisplayFontSize] = useState(saved('displayFontSize', 14));
+        const [pendingFontSize, setPendingFontSize] = useState(saved('displayFontSize', 14));
+        const [keyboardFontSize, setKeyboardFontSize] = useState(saved('keyboardFontSize', 20));
+        const [pendingKeyboardFontSize, setPendingKeyboardFontSize] = useState(saved('keyboardFontSize', 20));
+        const [buttonOrder, setButtonOrder] = useState(saved('buttonOrder', 'deleteFirst'));
+        const [undoSeconds, setUndoSeconds] = useState(saved('undoSeconds', 5));
+        const [soloOverrides, setSoloOverrides] = useState(saved('soloOverrides', {}));
+        const [showSoloEditor, setShowSoloEditor] = useState(false);
+        const [showVoiceList, setShowVoiceList] = useState(false);
+        const [activeSetting, setActiveSetting] = useState('set-1');
+        const [shortcutOpen, setShortcutOpen] = useState(false);
+        const settingsScrollRef = useRef(null);
+        const [useAudioFiles, setUseAudioFiles] = useState(saved('useAudioFiles', true));
+        const [deviceType, setDeviceType] = useState('mobile');
+        
+        const [isGuideOpen, setIsGuideOpen] = useState(false);
+        const [isQaOpen, setIsQaOpen] = useState(false);
+        
+        const [setupState, setSetupState] = useState(0);
+        const setupStateRef = useRef(0);
+        const [updateProgress, setUpdateProgress] = useState(0);
+        const [installPrompt, setInstallPrompt] = useState(null);
+        const [isInstalling, setIsInstalling] = useState(false);
+        const [dontShowAgain, setDontShowAgain] = useState(false);
+        const [settingShowSetup, setSettingShowSetup] = useState(true);
+        const [isInstalled, setIsInstalled] = useState(false);   // 裝過了（可能還在瀏覽器裡看）
+        const [isStandalone, setIsStandalone] = useState(false); // 現在就是從桌面圖示開的
+        const [showOtherInstall, setShowOtherInstall] = useState(false);
+        useEffect(() => { setupStateRef.current = setupState; }, [setupState]);
+
+        // 任何設定變動時自動存檔
+        useEffect(() => {
+            try {
+                localStorage.setItem(SAVE_KEY, JSON.stringify({
+                    theme, language, enabledLanguages, voiceSettings, ttsRate,
+                    displayFontSize, keyboardFontSize, buttonOrder, soloOverrides, useAudioFiles, undoSeconds
+                }));
+            } catch (e) { /* 無痕模式等情況存不了，忽略即可 */ }
+        }, [theme, language, enabledLanguages, voiceSettings, ttsRate, displayFontSize, keyboardFontSize, buttonOrder, soloOverrides, useAudioFiles, undoSeconds]);
+
+        // 把自訂呼讀音同步給發音函式使用
+        useEffect(() => {
+            Object.keys(SOLO_OVERRIDE).forEach(k => delete SOLO_OVERRIDE[k]);
+            Object.assign(SOLO_OVERRIDE, soloOverrides || {});
+        }, [soloOverrides]);
+
+        useEffect(() => {
+            const handleResize = () => {
+                const width = window.innerWidth;
+                if (width < 640) setDeviceType('mobile');
+                else if (width < 1024) setDeviceType('tablet');
+                else setDeviceType('desktop');
+            };
+            handleResize();
+            window.addEventListener('resize', handleResize);
+            return () => window.removeEventListener('resize', handleResize);
+        }, []);
+
+        useEffect(() => {
+            const checkInstalled = () => {
+                if (window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone) {
+                    setIsInstalled(true);
+                    setIsStandalone(true);
+                }
+            };
+            checkInstalled();
+
+            // 接手在 React 載入前就被捕捉到的安裝事件
+            if (window.__aacInstallPrompt) setInstallPrompt(window.__aacInstallPrompt);
+            const handleEarlyReady = () => setInstallPrompt(window.__aacInstallPrompt);
+            window.addEventListener('aac-install-ready', handleEarlyReady);
+
+            const handleBeforeInstallPrompt = (e) => {
+                e.preventDefault();
+                window.__aacInstallPrompt = e;
+                setInstallPrompt(e);
+                setIsInstalled(false);
+            };
+
+            const handleAppInstalled = () => {
+                setIsInstalled(true);
+                setInstallPrompt(null);
+                window.__aacInstallPrompt = null;
+            };
+
+            window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+            window.addEventListener('appinstalled', handleAppInstalled);
+
+            return () => {
+                window.removeEventListener('aac-install-ready', handleEarlyReady);
+                window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+                window.removeEventListener('appinstalled', handleAppInstalled);
+            };
+        }, []);
+
+        const handleInstall = async () => {
+            if (!installPrompt) return;
+            setIsInstalling(true);
+            try {
+                installPrompt.prompt();
+                const { outcome } = await installPrompt.userChoice;
+                if (outcome === 'accepted') {
+                    setInstallPrompt(null);
+                    window.__aacInstallPrompt = null;
+                    setIsInstalled(true);
+                }
+            } catch (err) {
+                console.error("安裝發生錯誤", err);
+            } finally {
+                setIsInstalling(false);
+            }
+        };
+
+        // ---- 偵測網站附的音檔（例如教育部那 37 個）到底有沒有放上去 ----
+        // 讓使用者一眼看出每個符號現在到底是用哪一種聲音在唸。
+        const [siteAudio, setSiteAudio] = useState(null);   // null = 還沒檢查
+        const [probing, setProbing] = useState(false);
+
+        const probeSiteAudio = async () => {
+            setProbing(true);
+            // 手動展開時清掉「找不到」的記錄，重新完整檢查一次
+            Object.keys(audioMissing).forEach(k => delete audioMissing[k]);
+            await scanSiteAudio();
+            setSiteAudio({ ...audioFound });
+            setProbing(false);
+        };
+
+        // ---- 使用者錄音：狀態與操作 ----
+        const [userClips, setUserClips] = useState({});      // 檔名 → 播放網址
+        const [recordingSym, setRecordingSym] = useState(null);
+        const [recordMsg, setRecordMsg] = useState('');
+        const [clearVoiceConfirm, setClearVoiceConfirm] = useState(false);
+        const mediaRef = useRef({ stream: null, recorder: null, chunks: [], sym: null });
+
+        // 開啟時把裝置裡的錄音載入記憶體，播放才不會延遲；
+        // 同時查一次網站上有哪些音檔，之後按鍵才能立刻判斷。
+        useEffect(() => {
+            scanSiteAudio().catch(() => {});
+            let urls = [];
+            voiceLoadAll().then(all => {
+                const map = {};
+                Object.keys(all).forEach(k => {
+                    const rec = all[k];
+                    // 舊版只存 blob，沒有來源資訊，一律當成「匯入的」
+                    const blob = (rec && rec.blob) ? rec.blob : rec;
+                    const src = (rec && rec.src) ? rec.src : 'imp';
+                    if (!blob) return;
+                    const u = URL.createObjectURL(blob);
+                    map[k] = { url: u, src };
+                    USER_AUDIO[k] = u;
+                    urls.push(u);
+                });
+                setUserClips(map);
+            }).catch(() => {});
+            return () => urls.forEach(u => URL.revokeObjectURL(u));
+        }, []);
+
+        // src: 'rec' = 用網頁的錄音鈕錄的、'imp' = 從檔案匯入的
+        const saveClip = async (name, blob, src) => {
+            await voicePut(name, { blob, src: src || 'rec', at: Date.now() });
+            const url = URL.createObjectURL(blob);
+            if (USER_AUDIO[name]) URL.revokeObjectURL(USER_AUDIO[name]);
+            USER_AUDIO[name] = url;
+            setUserClips(prev => ({ ...prev, [name]: { url, src: src || 'rec' } }));
+        };
+
+        const deleteClip = async (name) => {
+            await voiceDel(name);
+            if (USER_AUDIO[name]) { URL.revokeObjectURL(USER_AUDIO[name]); delete USER_AUDIO[name]; }
+            setUserClips(prev => { const n = { ...prev }; delete n[name]; return n; });
+        };
+
+        const clearAllClips = async () => {
+            await voiceClearAll();
+            Object.keys(USER_AUDIO).forEach(k => { URL.revokeObjectURL(USER_AUDIO[k]); delete USER_AUDIO[k]; });
+            const n = Object.keys(userClips).length;
+            setUserClips({});
+            setClearVoiceConfirm(false);
+            // 刪掉自己的錄音後，接手的是「網站音檔」，沒有網站音檔才輪到手機語音。
+            // 訊息要照實際情況寫，否則使用者會以為音質變差了。
+            const siteCount = siteAudio ? Object.keys(siteAudio).length : 0;
+            const after = siteCount > 0
+                ? `這些符號改回使用網站附的音檔（${siteCount} 個）。`
+                : '這些符號改回使用手機語音。';
+            setRecordMsg(`🗑 已刪除 ${n} 段聲音，${after}`);
+        };
+
+        // 依檔名比對匯入（b.wav、p.mp3…），一次可選多個
+        // ================================================================
+        // 【檔名比對】老師習慣直接用注音符號命名（ㄅ.wav），
+        //   不必勉強記英文代號。這裡兩種都認，也容許檔名帶編號或說明。
+        //   ※ 網站的 audio 資料夾仍請用英文檔名——那是網址的一部分，
+        //     中文會被轉成一長串編碼，在不同系統間容易出錯。
+        // ================================================================
+        const SYM_TO_NAME = ZHUYIN_AUDIO_NAME;              // ㄅ → b
+        const VALID_NAMES = new Set(Object.values(ZHUYIN_AUDIO_NAME));
+
+        const matchClipName = (filename) => {
+            // normalize 是為了統一不同系統匯出的編碼寫法，避免看起來一樣卻比對不到
+            const base = filename.replace(/\.[^.]+$/, '').trim().normalize('NFC');
+
+            // 第一種：英文代號完全相符，例如 b.wav、ZH.wav
+            const lower = base.toLowerCase();
+            if (VALID_NAMES.has(lower)) return lower;
+
+            // 第二種：注音符號完全相符，例如 ㄅ.wav
+            if (SYM_TO_NAME[base]) return SYM_TO_NAME[base];
+
+            // 第三種：檔名裡「剛好只出現一個」注音符號，例如 01-ㄅ.wav、ㄅ 玻.wav
+            //          出現兩個以上就不猜，例如 ㄅㄛ.wav 是音節而不是單一符號
+            const found = [];
+            for (const ch of base) {
+                if (SYM_TO_NAME[ch] && found.indexOf(ch) === -1) found.push(ch);
+            }
+            if (found.length === 1) return SYM_TO_NAME[found[0]];
+
+            return null;
+        };
+
+        // 匯入結果留在畫面上直到使用者關閉。
+        // 認不出來的檔名要「全部列出」，否則使用者不知道該去改哪幾個檔。
+        const [importResult, setImportResult] = useState(null);
+
+        const importClips = async (fileList) => {
+            const files = Array.from(fileList || []);
+            if (!files.length) return;
+            let ok = 0;
+            const skip = [];
+            for (const f of files) {
+                const name = matchClipName(f.name);
+                if (!name) { skip.push(f.name); continue; }
+                try { await saveClip(name, f, 'imp'); ok++; } catch (e) { skip.push(f.name); }
+            }
+            setImportResult({ ok, skip });
+        };
+
+        const startRecording = async (sym) => {
+            setRecordMsg('');
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: false }
+                });
+                let mime = '';
+                for (const m of ['audio/webm', 'audio/mp4', 'audio/ogg']) {
+                    if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) { mime = m; break; }
+                }
+                const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+                mediaRef.current = { stream, recorder, chunks: [], sym };
+                recorder.ondataavailable = e => { if (e.data.size) mediaRef.current.chunks.push(e.data); };
+                recorder.onstop = async () => {
+                    const m = mediaRef.current;
+                    m.stream.getTracks().forEach(t => t.stop());
+                    try {
+                        const raw = new Blob(m.chunks, { type: m.recorder.mimeType || 'audio/webm' });
+                        const wav = await tidyRecording(raw);
+                        await saveClip(ZHUYIN_AUDIO_NAME[m.sym], wav, 'rec');
+                        setRecordMsg(`🎤 「${m.sym}」錄好了，按 🔊 試聽聽聽看`);
+                    } catch (err) {
+                        setRecordMsg('⚠️ 錄音太小聲或處理失敗，請再錄一次');
+                    }
+                    setRecordingSym(null);
+                };
+                recorder.start();
+                setRecordingSym(sym);
+            } catch (e) {
+                setRecordMsg('⚠️ 無法使用麥克風。請確認網址是 https 開頭，並允許麥克風權限。');
+            }
+        };
+
+        const stopRecording = () => {
+            const r = mediaRef.current.recorder;
+            if (r && r.state !== 'inactive') r.stop();
+        };
+
+        // ================================================================
+        // 【語音檢查】給沒有人在旁邊協助的家庭使用。
+        //   重點是給一個明確的結論，不是列出技術細節——
+        //   看到一堆紅色叉叉只會讓人以為壞掉而放棄，即使實際上能用。
+        //   每一項之間要等前一句唸完再開始，否則會互相打斷、誤判成失敗。
+        // ================================================================
+        const [voiceDiag, setVoiceDiag] = useState(null);   // { ok, detail }
+        const [diagBusy, setDiagBusy] = useState(false);
+
+        const wait = (ms) => new Promise(r => setTimeout(r, ms));
+
+        const trySpeak = (label, build) => new Promise((resolve) => {
+            const ss = window.speechSynthesis;
+            let settled = false;
+            const finish = (ok, why) => {
+                if (settled) return;
+                settled = true;
+                resolve({ label, ok, why: why || '' });
+            };
+            try {
+                const u = new SpeechSynthesisUtterance('測試');
+                build(u);
+                u.onstart = () => finish(true);
+                u.onerror = (e) => finish(false, e.error || '錯誤');
+                ss.speak(u);
+                setTimeout(() => finish(false, '沒有反應'), 3000);
+            } catch (e) { finish(false, e.message); }
+        });
+
+        const runVoiceDiag = async () => {
+            if (diagBusy) return;
+            setDiagBusy(true);
+            setVoiceDiag(null);
+            const ss = window.speechSynthesis;
+            try { ss.cancel(); } catch (e) {}
+            await wait(200);
+
+            const all = ss.getVoices() || [];
+            const zh = getFilteredVoices('zh', all);
+            const results = [];
+
+            // 一項一項來，每項之間等前一句完全結束，避免互相打斷造成誤判
+            const runOne = async (label, build) => {
+                const r = await trySpeak(label, build);
+                results.push(r);
+                await wait(1400);
+                try { ss.cancel(); } catch (e) {}
+                await wait(250);
+            };
+
+            await runOne('基本發音', () => {});
+            await runOne('中文發音', (u) => { u.lang = 'zh-TW'; });
+            if (zh.length) {
+                await runOne('指定語音（' + zh[0].name + '）', (u) => { u.voice = zh[0]; u.lang = zh[0].lang; });
+            }
+            await runOne('目前的說話速度', (u) => { u.lang = 'zh-TW'; u.rate = Number(ttsRate) || 1; });
+
+            const okCount = results.filter(r => r.ok).length;
+            const detail = [
+                '中文語音 ' + zh.length + ' 個（全部 ' + all.length + ' 個）',
+                zh.length ? ('使用中：' + (zh[0].name || '') + ' / ' + (zh[0].lang || '')) : '找不到中文語音',
+                '綁定設定：' + (voiceSettings.zhuyin || '未指定（自動選第一個）'),
+                '說話速度：' + ttsRate,
+                '',
+                ...results.map(r => (r.ok ? '✓ ' : '✗ ') + r.label + (r.why ? '（' + r.why + '）' : ''))
+            ].join('\n');
+
+            setVoiceDiag({ ok: okCount > 0, zhCount: zh.length, detail });
+            setDiagBusy(false);
+        };
+        // 刪除全部錄音的確認視窗。
+        // 設定區與主畫面是兩個各自獨立的畫面，
+        // 視窗只寫在其中一邊的話，另一邊按下去會看不到（或跑到別的畫面）。
+        // 因此抽成共用元件，兩邊都掛上。
+        const ClearVoiceModal = () => (
+            <>
+                {clearVoiceConfirm && (
+                <div role="dialog" aria-modal="true" className="fixed inset-0 bg-black/70 z-[9999] flex items-center justify-center p-3">
+                    <div className="bg-white rounded-2xl p-4 max-w-md w-full shadow-2xl border-4 border-rose-500">
+                        <p className="text-lg font-black text-gray-800 mb-2 text-center">
+                            要刪除全部 {Object.keys(userClips).length} 段聲音嗎？
+                        </p>
+                        <p className="text-sm text-rose-900 bg-rose-50 border border-rose-300 rounded-lg p-2 mb-2 leading-snug">
+                            ⚠️ <strong>無法復原。</strong>刪除後這些符號會改回用
+                            {siteAudio && Object.keys(siteAudio).length > 0 ? '網站附的音檔' : '手機語音'}，
+                            要再用自己的聲音必須重錄或重新匯入。
+                        </p>
+                        <p className="text-xs text-gray-500 mb-3 leading-snug">
+                            💡 只想刪一兩個的話，關掉這裡，按清單中該符號旁的 🗑 就好。
+                        </p>
+                        <div className="flex gap-2">
+                            <button
+                                onClick={() => setClearVoiceConfirm(false)}
+                                className="flex-1 bg-emerald-600 text-white font-black py-3 rounded-xl shadow-md active:scale-95 transition-all"
+                            >不要刪</button>
+                            <button
+                                onClick={clearAllClips}
+                                className="flex-1 bg-white text-rose-700 border-2 border-rose-400 font-bold py-3 rounded-xl active:scale-95 transition-all"
+                            >確定刪除</button>
+                        </div>
+                    </div>
+                </div>
+            )}
+            </>
+        );
+
+        // ---- 全螢幕 ----
+        // iPhone 的 Safari 不支援網頁全螢幕（iPad、Android、電腦可以）。
+        // 不支援時不要讓按鈕「按了沒反應」，改成告訴使用者可以怎麼做。
+        const [isFullscreen, setIsFullscreen] = useState(false);
+        const [fsHint, setFsHint] = useState(false);
+
+        useEffect(() => {
+            // 全螢幕可能因為系統對話框（選檔案、安裝提示）而被中斷，
+            // 這時不一定會收到 fullscreenchange。所以除了事件之外，
+            // 也在畫面尺寸變動、切回前景時重新核對一次實際狀態。
+            const readFs = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+            const onFsChange = () => setIsFullscreen(readFs());
+            const onVisible = () => { if (!document.hidden) onFsChange(); };
+            document.addEventListener('fullscreenchange', onFsChange);
+            document.addEventListener('webkitfullscreenchange', onFsChange);
+            window.addEventListener('resize', onFsChange);
+            window.addEventListener('focus', onFsChange);
+            document.addEventListener('visibilitychange', onVisible);
+            onFsChange();
+
+            // 安裝提示、選檔案這類系統對話框中斷全螢幕時，
+            // 有些瀏覽器不會發出任何通知，按鈕文字就會卡住不動。
+            // 定期核對一次實際狀態（成本極低），確保按鈕永遠顯示正確。
+            const poll = setInterval(() => {
+                setIsFullscreen(prev => (prev === readFs() ? prev : readFs()));
+            }, 800);
+
+            return () => {
+                clearInterval(poll);
+                document.removeEventListener('fullscreenchange', onFsChange);
+                document.removeEventListener('webkitfullscreenchange', onFsChange);
+                window.removeEventListener('resize', onFsChange);
+                window.removeEventListener('focus', onFsChange);
+                document.removeEventListener('visibilitychange', onVisible);
+            };
+        }, []);
+
+        const toggleFullscreen = () => {
+            const doc = document.documentElement;
+            // 一律以「實際狀態」判斷，不看畫面上的按鈕文字，
+            // 避免狀態不同步時按下去毫無反應。
+            const inFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+            const sync = () => setTimeout(
+                () => setIsFullscreen(!!(document.fullscreenElement || document.webkitFullscreenElement)),
+                150
+            );
+
+            if (inFs) {
+                if (document.exitFullscreen) document.exitFullscreen();
+                else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+                sync();
+                return;
+            }
+            if (doc.requestFullscreen) {
+                const r = doc.requestFullscreen();
+                if (r && r.then) r.then(sync).catch(() => { setIsFullscreen(false); setFsHint(true); });
+                else sync();
+            } else if (doc.webkitRequestFullscreen) {
+                doc.webkitRequestFullscreen();
+                sync();
+            } else {
+                setIsFullscreen(false);
+                setFsHint(true);
+            }
+        };
+
+        useEffect(() => {
+            const shouldHide = localStorage.getItem('aac_show_setup') === 'false';
+            setSettingShowSetup(!shouldHide);
+            let readyTimer;
+
+            if (!shouldHide) {
+                setSetupState(1);
+                // 保險：萬一瀏覽器不支援 Service Worker 或事件沒送到，最多等 12 秒
+                readyTimer = setTimeout(() => setSetupState(2), 12000);
+            }
+
+            // 真的下載完成才顯示「準備就緒」
+            const handleCacheProgress = (e) => {
+                const d = (e && e.detail) || {};
+                if (d.total) setUpdateProgress(Math.round(d.done / d.total * 100));
+                if (setupStateRef.current !== 3) setSetupState(3);
+            };
+            const handleCacheDone = () => {
+                clearTimeout(readyTimer);
+                setUpdateProgress(100);
+                setTimeout(() => setSetupState(2), 400);
+            };
+            const handleReady = () => {
+                if (setupStateRef.current === 3) return;   // 正在下載就別插隊
+                clearTimeout(readyTimer);
+                setSetupState(2);
+            };
+            window.addEventListener('pwa-cache-progress', handleCacheProgress);
+            window.addEventListener('pwa-cache-done', handleCacheDone);
+            window.addEventListener('pwa-ready', handleReady);
+
+            const handleUpdateStarted = () => {
+                clearTimeout(readyTimer);
+                setSetupState(3); 
+                setUpdateProgress(0);
+            };
+
+            const handleInstalled = () => {
+                clearTimeout(readyTimer);
+                setUpdateProgress(100);
+                setTimeout(() => {
+                    setSetupState(2);
+                }, 500);
+            };
+
+            window.addEventListener('pwa-update-started', handleUpdateStarted);
+            window.addEventListener('pwa-installed', handleInstalled);
+
+            return () => {
+                clearTimeout(readyTimer);
+                window.removeEventListener('pwa-cache-progress', handleCacheProgress);
+                window.removeEventListener('pwa-cache-done', handleCacheDone);
+                window.removeEventListener('pwa-ready', handleReady);
+                window.removeEventListener('pwa-update-started', handleUpdateStarted);
+                window.removeEventListener('pwa-installed', handleInstalled);
+            };
+        }, []);
+
+        useEffect(() => {
+            if (setupState === 3 && updateProgress < 90) {
+                const timer = setTimeout(() => setUpdateProgress(p => p + 10), 400);
+                return () => clearTimeout(timer);
+            }
+        }, [setupState, updateProgress]);
+
+        const handleStartUsing = () => {
+            if (dontShowAgain) {
+                localStorage.setItem('aac_show_setup', 'false');
+                setSettingShowSetup(false);
+            } else {
+                localStorage.setItem('aac_show_setup', 'true');
+                setSettingShowSetup(true);
+            }
+            setSetupState(0);
+        };
+
+        // 點快捷欄 → 平滑捲到該區塊
+        const jumpToSetting = (id) => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            setActiveSetting(id);
+        };
+
+        // 捲動時自動高亮目前看到的區塊。
+        // 注意：實際在捲動的是設定區裡面的容器，不是整個視窗，
+        //       所以位置一定要相對於那個容器計算，否則會標到錯的項目。
+        useEffect(() => {
+            if (view !== 'settings') return;
+            const box = settingsScrollRef.current;
+            if (!box) return;
+
+            const update = () => {
+                // 已經捲到最底部：直接標最後一項（最後一區通常頂不到容器上緣）
+                if (box.scrollTop + box.clientHeight >= box.scrollHeight - 8) {
+                    setActiveSetting(SETTING_SHORTCUTS[SETTING_SHORTCUTS.length - 1].id);
+                    return;
+                }
+                const boxTop = box.getBoundingClientRect().top;
+                let current = SETTING_SHORTCUTS[0].id;
+                SETTING_SHORTCUTS.forEach(item => {
+                    const el = document.getElementById(item.id);
+                    if (el && el.getBoundingClientRect().top - boxTop <= 40) current = item.id;
+                });
+                setActiveSetting(current);
+            };
+
+            update();
+            box.addEventListener('scroll', update, { passive: true });
+            return () => box.removeEventListener('scroll', update);
+        }, [view]);
+
+        const toggleSettingShowSetup = () => {
+            const nextVal = !settingShowSetup;
+            setSettingShowSetup(nextVal);
+            localStorage.setItem('aac_show_setup', nextVal ? 'true' : 'false');
+        };
+
+        const keyboardMax = deviceType === 'mobile' ? 30 : deviceType === 'tablet' ? 36 : 40;
+
+        useEffect(() => {
+            if (pendingKeyboardFontSize > keyboardMax) {
+                setPendingKeyboardFontSize(keyboardMax);
+            }
+        }, [deviceType, keyboardMax]);
+        
+        useEffect(() => {
+            const loadVoices = () => {
+            let availableVoices = window.speechSynthesis.getVoices();
+            if (availableVoices.length === 0) return;
+            setVoices(availableVoices);
+
+            setVoiceSettings(prev => {
+                const newSettings = { ...prev };
+                // 挑預設語音：先看「語言代碼」再看名稱。
+                // Android 的語音名稱常是 zh-TW-language 這種格式，
+                // 只比對名稱關鍵字會挑到大陸口音或英式發音。
+                const getDef = (langKey, prefix, langCodes, keywords) => {
+                    const list = getFilteredVoices(prefix, availableVoices);
+                    if (list.length === 0) return '';
+                    // 使用者已經選過而且那個語音還在，就尊重使用者的選擇
+                    if (newSettings[langKey] && list.some(v => v.voiceURI === newSettings[langKey])) {
+                        return newSettings[langKey];
+                    }
+                    // 1. 語言代碼完全相符（zh-TW、en-US）
+                    for (const code of langCodes) {
+                        const m = list.find(v => (v.lang || '').toLowerCase().replace('_', '-') === code);
+                        if (m) return m.voiceURI;
+                    }
+                    // 2. 語言代碼開頭相符（zh-TW-xxx）
+                    for (const code of langCodes) {
+                        const m = list.find(v => (v.lang || '').toLowerCase().replace('_', '-').startsWith(code));
+                        if (m) return m.voiceURI;
+                    }
+                    // 3. 名稱含關鍵字
+                    for (const kw of keywords) {
+                        const m = list.find(v => (v.name || '').toLowerCase().includes(kw));
+                        if (m) return m.voiceURI;
+                    }
+                    return list[0].voiceURI;
+                };
+
+                newSettings.zhuyin  = getDef('zhuyin',  'zh', ['zh-tw', 'cmn-hant-tw', 'zh-hant-tw'], ['雅婷', 'yating', 'taiwan', '臺灣', '台灣']);
+                newSettings.english = getDef('english', 'en', ['en-us'], ['united states', 'american']);
+                newSettings.japanese = getDef('japanese', 'ja', ['ja-jp'], []);
+                newSettings.korean  = getDef('korean',  'ko', ['ko-kr'], []);
+                return newSettings;
+            });
+            };
+
+            loadVoices();
+            if (window.speechSynthesis.onvoiceschanged !== undefined) {
+            window.speechSynthesis.onvoiceschanged = loadVoices;
+            }
+        }, []);
+
+        // ================================================================
+        // 【沒有中文發音的主動偵測】
+        // 這個溝通板會分享給沒有人在旁邊協助的家庭。
+        // 「按了沒有聲音」是最容易讓人直接放棄的狀況，而原因多半只是
+        // 手機沒裝中文語音包——一個兩分鐘就能解決、但沒人會想到要去查的問題。
+        // 所以不能只在設定區的下拉選單裡標示，必須主動跳出來講清楚。
+        // ================================================================
+        useEffect(() => {
+            if (voiceChecked) return;
+            const timer = setTimeout(() => {
+                setVoiceChecked(true);
+                const zh = getFilteredVoices('zh', window.speechSynthesis.getVoices());
+                if (!zh || zh.length === 0) setNoVoiceAlert(true);
+            }, 3500);   // 給語音清單足夠的載入時間，避免誤報
+            return () => clearTimeout(timer);
+        }, [voices, voiceChecked]);
+
+        // 唸一小段。長文請用下方的 speak()，它會自動分句。
+        const speakChunk = (textToSpeak, overrideLang = null, rateScale = 1, onDone = null) => {
+            if (!textToSpeak) return;
+            const ss = window.speechSynthesis;
+            const utterance = new SpeechSynthesisUtterance(textToSpeak);
+            
+            const currentLang = overrideLang || language;
+            const voiceKey = currentLang === 'number' ? 'zhuyin' : currentLang;
+            
+            const targetVoiceURI = voiceSettings[voiceKey];
+            let selectedVoice = voices.find(v => v.voiceURI === targetVoiceURI);
+            
+            if (!selectedVoice) {
+                const fallbackList = getFilteredVoices(LANG_SETTINGS[voiceKey]?.prefix || 'zh', voices);
+                if (fallbackList.length > 0) selectedVoice = fallbackList[0];
+            }
+
+            if (selectedVoice) {
+                utterance.voice = selectedVoice;
+                utterance.lang = selectedVoice.lang; 
+            } else {
+                if (voiceKey === 'zhuyin') utterance.lang = 'zh-TW';
+                if (voiceKey === 'english') utterance.lang = 'en-US';
+                if (voiceKey === 'japanese') utterance.lang = 'ja-JP';
+                if (voiceKey === 'korean') utterance.lang = 'ko-KR';
+            }
+
+            const safeRate = Number(ttsRate);
+            utterance.rate = Math.min(2, Math.max(0.4, (isFinite(safeRate) ? safeRate : 1) * rateScale));
+
+            // 只有「確實卡在暫停狀態」時才解除。
+            // 無條件呼叫 resume() 在某些 Android 實作上反而會干擾接下來的 speak()。
+            try { if (ss.paused) ss.resume(); } catch (e) { /* 忽略 */ }
+
+            if (onDone) {
+                utterance.onend = onDone;
+                utterance.onerror = onDone;
+            }
+            ss.speak(utterance);
+        };
+
+        // ================================================================
+        // 【長文朗讀】把長段落切成短句，一句唸完再唸下一句。
+        //   原本是讓引擎一次唸完整段，再用 pause/resume 定時「戳」它防止中斷，
+        //   但那個手法在離線、或引擎切換成離線語音時很容易把朗讀直接殺掉。
+        //   分句朗讀每一段都很短，不會觸發引擎的長度上限，也不需要任何 hack。
+        // ================================================================
+        const speakQueue = useRef({ parts: [], idx: 0, token: 0 });
+
+        // 停止朗讀。一定要連「分句佇列」一起作廢，
+        // 否則關掉視窗後剩下的句子還會自己接著唸。
+        const stopSpeaking = () => {
+            speakQueue.current.token++;
+            try { window.speechSynthesis.cancel(); } catch (e) { /* 忽略 */ }
+        };
+
+        const speak = (textToSpeak, overrideLang = null, rateScale = 1) => {
+            if (!textToSpeak) return;
+            const ss = window.speechSynthesis;
+            ss.cancel();
+
+            // 每次朗讀給一個編號，中途被打斷時舊的佇列就自動失效
+            const token = ++speakQueue.current.token;
+
+            // 依標點切句，過長的句子再依逗號切；都沒有標點就硬切
+            const raw = String(textToSpeak);
+            let parts = raw.split(/(?<=[。！？；\n])/).filter(t => t.trim());
+            const refined = [];
+            for (let p of parts) {
+                if (p.length <= 80) { refined.push(p); continue; }
+                const sub = p.split(/(?<=[，、,])/);
+                let buf = '';
+                for (const t of sub) {
+                    if ((buf + t).length > 80) { if (buf) refined.push(buf); buf = t; }
+                    else buf += t;
+                }
+                if (buf) refined.push(buf);
+            }
+            const final = [];
+            for (const p of refined) {
+                if (p.length <= 120) { final.push(p); continue; }
+                for (let i = 0; i < p.length; i += 100) final.push(p.slice(i, i + 100));
+            }
+
+            const list = final.length ? final : [raw];
+            const next = (i) => {
+                if (token !== speakQueue.current.token) return;   // 已被新的朗讀取代
+                if (i >= list.length) return;
+                speakChunk(list[i], overrideLang, rateScale, () => {
+                    // 稍微間隔，讓引擎有時間接上下一句
+                    setTimeout(() => next(i + 1), 60);
+                });
+            };
+            next(0);
+        };
+
+        const handlePlayVoice = () => {
+            let fullText = '';
+            if (language === 'zhuyin') {
+            const allSyllables = [...completedInputs];
+            if (currentSyllable.length > 0) allSyllables.push(currentSyllable.join(''));
+            fullText = allSyllables.map(s => {
+                if (PUNCTUATIONS.includes(s)) return s;
+                return getHanziFromZhuyin(s);
+            }).join('');
+            } else if (language === 'korean') {
+            const allSyllables = [...completedInputs];
+            if (currentSyllable.length > 0) allSyllables.push(currentSyllable.join(''));
+            fullText = allSyllables.map(s => getHangulFromJamo(s.trim())).join(' ');
+            } else {
+            fullText = completedInputs.join('') + currentSyllable.join('');
+            }
+            speak(fullText.trim());
+        };
+
+        const handleTestVoice = (langKey) => {
+            const testText = LANG_SETTINGS[langKey]?.testText || '測試';
+            speak(testText, langKey);
+        };
+
+        // --- 防呆核心：依據嚴謹字典進行過濾 ---
+        const getAvailableKeys = useMemo(() => {
+            if (language === 'zhuyin') {
+                const validBases = Object.keys(ZHUYIN_DICT);
+                let validKeys = [];
+
+                if (currentSyllable.length === 0) {
+                    const starters = new Set(validBases.map(b => b.charAt(0)));
+                    validKeys = Array.from(starters);
+                    validKeys.push(...PUNCTUATIONS);
+                } else {
+                    const currentStr = currentSyllable.join('');
+                    const nextChars = new Set();
+                    
+                    validBases.forEach(base => {
+                        if (base.startsWith(currentStr) && base.length > currentStr.length) {
+                            nextChars.add(base.charAt(currentStr.length));
+                        }
+                    });
+                    validKeys = Array.from(nextChars);
+
+                    // 如果目前字串本身就是完整的音基底，只推入合法的聲調
+                    if (validBases.includes(currentStr)) {
+                        const tones = ZHUYIN_DICT[currentStr];
+                        if (tones[0] !== '-') validKeys.push('一聲');
+                        if (tones[1] !== '-') validKeys.push('ˊ');
+                        if (tones[2] !== '-') validKeys.push('ˇ');
+                        if (tones[3] !== '-') validKeys.push('ˋ');
+                        if (tones[4] !== '-') validKeys.push('˙');
+                    }
+                }
+                return validKeys;
+
+            } else if (language === 'japanese') {
+                const baseKeys = KEYBOARD_LAYOUTS.japanese.flat().filter(k => k !== '゛/゜' && k !== '小' && k !== '');
+                const lastChar = currentSyllable[currentSyllable.length - 1];
+                let validKeys = [...baseKeys];
+                if (lastChar && JP_DAKUTEN[lastChar]) validKeys.push('゛/゜');
+                if (lastChar && JP_SMALL[lastChar]) validKeys.push('小');
+                return validKeys;
+            } else if (language === 'korean') {
+                if (currentSyllable.length === 0) return [...KOR_C, ...KOR_V, 'SPACE'];
+                if (currentSyllable.length === 1) {
+                    if (KOR_C.includes(currentSyllable[0])) return [...KOR_V, 'SPACE'];
+                    if (KOR_V.includes(currentSyllable[0])) return ['SPACE'];
+                }
+                if (currentSyllable.length === 2) {
+                    if (KOR_C.includes(currentSyllable[0]) && KOR_V.includes(currentSyllable[1])) return [...KOR_C, 'SPACE'];
+                    return ['SPACE'];
+                }
+                if (currentSyllable.length === 3) return ['SPACE'];
+                return ['SPACE'];
+            }
+            return null;
+        }, [currentSyllable, language]);
+
+        const handleKeyPress = (char) => {
+            if (undoBuffer) setUndoBuffer(null);   // 開始打新內容就不再顯示復原
+            let textToSpeak = char;
+            let soloSymbol = null;
+
+            if (language === 'zhuyin' && PUNCTUATIONS.includes(char)) {
+                speak(PUNCT_NAMES[char] || char);
+                const newCompleted = [...completedInputs];
+                if (currentSyllable.length > 0) newCompleted.push(currentSyllable.join(''));
+                newCompleted.push(char);
+                setCompletedInputs(newCompleted);
+                setCurrentSyllable([]);
+                return;
+            }
+
+            if (language === 'japanese') {
+                if (char === '゛/゜') {
+                    const lastChar = currentSyllable[currentSyllable.length - 1];
+                    if (JP_DAKUTEN[lastChar]) {
+                        const newChar = JP_DAKUTEN[lastChar];
+                        setCurrentSyllable(prev => [...prev.slice(0, -1), newChar]);
+                        speak(newChar);
+                    }
+                    return;
+                } else if (char === '小') {
+                    const lastChar = currentSyllable[currentSyllable.length - 1];
+                    if (JP_SMALL[lastChar]) {
+                        const newChar = JP_SMALL[lastChar];
+                        setCurrentSyllable(prev => [...prev.slice(0, -1), newChar]);
+                        speak(newChar);
+                    }
+                    return;
+                }
+            }
+
+            if (language === 'zhuyin') {
+                if (ZHUYIN_CATS.T.includes(char)) {
+                    let toneMark = char === '一聲' ? '' : char;
+                    textToSpeak = getHanziFromZhuyin([...currentSyllable, toneMark].join('')); 
+                } else if (char === 'SPACE') {
+                    textToSpeak = '空格';
+                } else {
+                    textToSpeak = getSoloChar(char) || char; // 單一注音符號 → 唸呼讀音
+                    soloSymbol = char;                        // 標記：這是單一符號，優先用語音檔
+                }
+            } else if (language === 'korean') {
+                if (char === 'SPACE') textToSpeak = '띄어쓰기';
+                else {
+                    const nextSyllable = [...currentSyllable, char];
+                    if (nextSyllable.length >= 2) textToSpeak = getHangulFromJamo(nextSyllable.join(''));
+                    else textToSpeak = char;
+                }
+            } else {
+                if (char === 'SPACE') {
+                    if (language === 'english') textToSpeak = 'space';
+                    else if (language === 'japanese') textToSpeak = 'スペース';
+                    else textToSpeak = '空格';
+                }
+            }
+            if (soloSymbol && useAudioFiles && hasClip(soloSymbol)) {
+                // 已經確定有音檔才播音檔（不再邊等邊猜）。
+                // 這只影響「按下單一符號」的即時回饋，
+                // 按下聲調時唸出的完整音節仍走語音引擎，拼讀不受影響。
+                stopSpeaking();
+                playZhuyinAudio(soloSymbol).then(ok => { if (!ok) speak(textToSpeak, null, 1.15); });
+            } else if (soloSymbol) {
+                speak(textToSpeak, null, 1.15);
+            } else {
+                speak(textToSpeak);
+            }
+
+            if (language === 'zhuyin') {
+                if (ZHUYIN_CATS.T.includes(char)) {
+                    let toneMark = char === '一聲' ? '' : char;
+                    setCompletedInputs([...completedInputs, [...currentSyllable, toneMark].join('')]);
+                    setCurrentSyllable([]);
+                } else {
+                    setCurrentSyllable([...currentSyllable, char]);
+                }
+            } else if (language === 'korean') {
+                if (char === 'SPACE') {
+                    setCompletedInputs([...completedInputs, currentSyllable.join('') + ' ']);
+                    setCurrentSyllable([]);
+                } else {
+                    if (getAvailableKeys && !getAvailableKeys.includes(char)) {
+                        if (KOR_C.includes(char) || KOR_V.includes(char)) {
+                            if (currentSyllable.length > 0) {
+                                setCompletedInputs([...completedInputs, currentSyllable.join('')]);
+                            }
+                            setCurrentSyllable([char]);
+                        }
+                        return;
+                    }
+                    setCurrentSyllable([...currentSyllable, char]);
+                }
+            } else {
+                if (char === 'SPACE') {
+                    setCompletedInputs([...completedInputs, currentSyllable.join('') + ' ']);
+                    setCurrentSyllable([]);
+                } else {
+                    setCurrentSyllable([...currentSyllable, char]);
+                }
+            }
+        };
+
+        const handleBackspace = () => {
+            if (currentSyllable.length > 0) {
+                setCurrentSyllable(prev => prev.slice(0, -1));
+            } else if (completedInputs.length > 0) {
+                const newInputs = [...completedInputs];
+                const lastCompleted = newInputs.pop().trim();
+                if (PUNCTUATIONS.includes(lastCompleted)) {
+                    setCompletedInputs(newInputs);
+                    setCurrentSyllable([]);
+                } else {
+                    const chars = lastCompleted.split('');
+                    const lastChar = chars[chars.length - 1];
+                    if (['ˊ', 'ˇ', 'ˋ', '˙'].includes(lastChar)) chars.pop();
+                    setCompletedInputs(newInputs);
+                    setCurrentSyllable(chars);
+                }
+            }
+        };
+
+        // ================================================================
+        // 【清空的保護機制】
+        // 對打字費力的使用者來說，辛苦打完一段話誤觸清空是很大的挫折，
+        // 身邊又不一定有人能幫忙重打。
+        // 這裡不用「確認視窗」，而是用「可以復原」——
+        //   確認視窗每次清空都要多按一下，對手部功能受限的人是實質負擔；
+        //   復原則是照常清空、不擋路，只有真的按錯時才需要多動作。
+        // 復原鈕會在幾秒後自動消失，避免一直佔住顯示區。
+        // ※ 這個秒數可依使用者調整：操作或反應較慢的孩子可以調長一點。
+        // ================================================================
+        const [undoBuffer, setUndoBuffer] = useState(null);
+
+        // 時間到就自動收起復原鈕（開始打新內容時也會收起，見 handleKeyPress）
+        // undoSeconds 為 0 表示不自動消失，留到下次按鍵為止。
+        useEffect(() => {
+            if (!undoBuffer || !undoSeconds) return;
+            const timer = setTimeout(() => setUndoBuffer(null), undoSeconds * 1000);
+            return () => clearTimeout(timer);
+        }, [undoBuffer, undoSeconds]);
+
+        const handleClear = () => {
+            if (completedInputs.length > 0 || currentSyllable.length > 0) {
+                setUndoBuffer({ completed: completedInputs, current: currentSyllable });
+            }
+            setCompletedInputs([]);
+            setCurrentSyllable([]);
+        };
+
+        const handleUndoClear = () => {
+            if (!undoBuffer) return;
+            setCompletedInputs(undoBuffer.completed);
+            setCurrentSyllable(undoBuffer.current);
+            setUndoBuffer(null);
+        };
+
+        const currentTheme = THEMES[theme];
+        // 停用鍵仍要「看得出是哪個符號」——原本灰字對比僅 2.31，弱視使用者看不清。
+        // 加深文字並保留斜線底紋，用兩種方式（顏色＋紋理）表示停用，不單靠顏色。
+        const disabledStyle = {
+            backgroundColor: '#e8eaed', color: '#5f6672', 
+            backgroundImage: 'repeating-linear-gradient(45deg, transparent, transparent 8px, rgba(0,0,0,0.07) 8px, rgba(0,0,0,0.07) 16px)',
+            cursor: 'not-allowed', borderColor: 'transparent', boxShadow: 'none'
+        };
+
+        if (view === 'settings') {
+            const allLangKeys = ['zhuyin', 'english', 'japanese', 'korean'];
+
+            return (
+            <div className={`app-shell w-full flex flex-col p-4 short:p-2 ${theme === "highContrast" ? "theme-contrast" : ""} ${currentTheme.bg} text-gray-900 relative`}>
+                
+                <div className="flex flex-col short:flex-row md:flex-row justify-between items-start md:items-center short:items-center mb-6 short:mb-2 bg-blue-600 text-white p-3 rounded-xl shadow-md shrink-0 gap-3">
+                    <h2 className="text-xl md:text-3xl font-bold flex items-center gap-2 shrink-0">
+                        <Settings className="w-6 h-6 md:w-9 md:h-9"/> 設定區
+                    </h2>
+                    <div className="grid grid-cols-3 gap-2 w-full short:w-auto md:w-auto short:flex md:flex justify-end">
+                        <button onClick={() => setIsGuideOpen(true)} className="bg-teal-600 hover:bg-teal-700 text-white p-2 md:px-4 rounded-lg text-xs md:text-sm font-black transition-colors shadow-sm active:scale-95 flex items-center justify-center text-center leading-tight">
+                            📖<br className="short:hidden md:hidden"/> 新手指南
+                        </button>
+                        <button onClick={() => setIsQaOpen(true)} className="bg-amber-500 hover:bg-amber-600 text-white p-2 md:px-4 rounded-lg text-xs md:text-sm font-black transition-colors shadow-sm active:scale-95 flex items-center justify-center text-center leading-tight">
+                            ❓<br className="short:hidden md:hidden"/> 常見問題
+                        </button>
+                        <button onClick={() => { setPendingFontSize(displayFontSize); setView('keyboard'); }} className="bg-blue-500 hover:bg-blue-700 text-white p-2 md:px-4 rounded-lg text-xs md:text-sm font-black shadow-md active:scale-95 transition-transform flex items-center justify-center text-center leading-tight">
+                            ✔️<br className="short:hidden md:hidden"/> 完成返回
+                        </button>
+                    </div>
+                </div>
+
+                {/* --- 白話文除錯與說明視窗 --- */}
+                {isQaOpen && (
+                    <div className="fixed inset-0 bg-black/60 z-[999] flex items-center justify-center p-4 animate-fade-in backdrop-blur-sm">
+                        <div className="bg-white rounded-2xl max-w-3xl w-full p-6 max-h-[85dvh] overflow-y-auto shadow-xl relative border-4 border-amber-200 text-gray-700 leading-relaxed">
+                            <h3 className="text-xl font-black text-amber-600 mb-4 border-b border-gray-100 pb-2 flex justify-between items-center">
+                                <span className="flex items-center gap-2">❓ 常見問題與除錯教學</span>
+                                <button 
+                                    onClick={() => speak('常見問題與除錯教學。' + FAQ_ITEMS.map((it, i) => `第${i + 1}題。${it.speak}`).join(' '), 'zhuyin')}
+                                    className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-xs font-bold transition-colors shadow-sm"
+                                >
+                                    🔊 全段朗讀
+                                </button>
+                            </h3>
+
+                            <div className="space-y-5 text-sm">
+                                {FAQ_ITEMS.map((item, i) => (
+                                    <div key={i}>
+                                        {(i === 0 || FAQ_ITEMS[i - 1].cat !== item.cat) && (
+                                            <p className="text-xs font-black text-gray-500 tracking-wider mt-6 first:mt-0 mb-2">{item.cat}</p>
+                                        )}
+                                        <div className={`border-l-4 ${item.color} pl-3`}>
+                                            <h4 className="font-bold text-gray-800 text-base mb-2 flex justify-between items-start gap-2">
+                                                <span>{item.q}</span>
+                                                <button
+                                                    onClick={() => speak(item.speak, 'zhuyin')}
+                                                    className="shrink-0 px-2 py-1 bg-emerald-600 text-white rounded text-[10px] font-bold shadow-sm"
+                                                >🔊 朗讀</button>
+                                            </h4>
+                                            {item.a}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+
+                            <button onClick={() => { stopSpeaking(); setIsQaOpen(false); }} className="mt-6 w-full bg-amber-500 hover:bg-amber-600 text-white py-3 rounded-xl font-black transition-colors shadow-lg">
+                                關閉常見問題
+                            </button>
+                        </div>
+                    </div>
+                )}
+
+                {/* 新手指南彈出視窗 */}
+                {isGuideOpen && (
+                    <div className="fixed inset-0 bg-black/50 z-[999] flex items-center justify-center p-4 animate-fade-in">
+                        <div className="bg-white rounded-2xl max-w-3xl w-full p-6 max-h-[85dvh] overflow-y-auto shadow-xl relative border-4 border-teal-200 text-gray-600 leading-relaxed">
+                            <h3 className="text-xl font-black text-teal-600 mb-4 border-b border-gray-100 pb-2 flex justify-between items-center">
+                                <span className="flex items-center gap-2">📖 新手指南與功能說明</span>
+                                <button 
+                                    onClick={() => speak("新手指南與功能說明。前端介面說明：一，訊息顯示區與播音鈕，用鍵盤打出來的字會顯示在此，點擊播音鈕可再次讀出整句。二，倒退鈕，逐字刪除顯示區的字。三，清空鈕，清空顯示區文字。四，鍵盤區，點擊按鈕會逐字唸出該注音符號的音，點擊聲調時會把整組拼起來的音完整唸出來。不合理的拼音組合會自動變灰色不能按，避免拼出不存在的音。五，切換鍵盤鈕，預設有注音、英文及數字鍵盤，可於後台額外選擇顯示日文、韓文鍵盤。六，全螢幕按鈕，進入滿版無網址列模式，提供學生最專注的版面。七，設定按鈕，前往後台進行個人化設定。後台區設定項目共八項：一，把溝通板放到桌面，會自動判斷您用的是安卓、蘋果還是電腦，直接給對應的做法。二，開啟時的系統檢查提示，控制每次打開要不要顯示準備就緒的視窗。三，啟用語言鍵盤，可設定要顯示哪些語言的鍵盤。四，倒退與清空，設定這兩個按鍵的上下位置，以及清空後復原按鈕要顯示幾秒。反應較慢的使用者可以把復原時間調長一點。五，顯示與語音設定，包含顯示區字體大小、注音鍵盤字體大小、說話速度，以及各語言的語音引擎綁定，三個滑桿都要按確認才會套用。六，色彩主題，替換介面配色風格，其中有高對比黑黃配色可供弱視使用者選用。七，注音的發音，這一區可以不用設定，只有覺得某個注音唸起來怪怪的時候才需要進來調整，展開後每個符號都可以試聽、錄下自己的聲音，或匯入音檔。八，關於與授權說明。另外，設定區最下方有一顆快速跳到其他設定的按鈕，點開會出現兩排捷徑，選一個就直接跳過去，不必一直往下滑。所有設定都會自動記住，下次打開不用重設。", 'zhuyin')}
+                                    className="px-3 py-1.5 bg-teal-500 hover:bg-teal-600 text-white rounded-lg text-xs font-bold transition-colors shadow-sm"
+                                >
+                                    🔊 整段朗讀
+                                </button>
+                            </h3>
+
+                            <div className="space-y-6 text-sm">
+                                <div>
+                                    <h4 className="font-bold text-gray-800 text-base mb-3 border-l-4 border-amber-500 pl-2 flex justify-between items-center">
+                                        🏠 前端介面說明
+                                        <button 
+                                            onClick={() => speak("前端介面說明：一，訊息顯示區與播音鈕，用鍵盤打出來的字會顯示在此，點擊播音鈕可再次讀出整句。二，倒退鈕，逐字刪除顯示區的字。三，清空鈕，清空顯示區文字。四，鍵盤區，點擊按鈕會逐字唸出該注音符號的音，點擊聲調時會把整組拼起來的音完整唸出來。不合理的拼音組合會自動變灰色不能按，避免拼出不存在的音。五，切換鍵盤鈕，預設有注音、英文及數字鍵盤，可於後台額外選擇顯示日文、韓文鍵盤。六，全螢幕按鈕，進入滿版無網址列模式，提供學生最專注的版面。七，設定按鈕，前往後台進行個人化設定。", 'zhuyin')}
+                                            className="px-2 py-1 bg-emerald-600 text-white rounded text-[10px] font-bold shadow-sm"
+                                        >🔊 朗讀此段</button>
+                                    </h4>
+
+                                    <div className="bg-gray-50 border-2 border-dashed border-gray-300 rounded-xl p-3 md:p-4 mb-4 space-y-3 text-center">
+                                        <div className="text-xs font-bold text-gray-500 mb-1 border-b border-gray-200 pb-1 text-left">💡 介面區域配置圖解</div>
+                                        
+                                        <div className="border-2 border-amber-400 bg-amber-50/30 rounded-xl p-2 flex gap-1.5 items-center relative min-h-[70px]">
+                                            <span className="absolute top-1 left-2 text-[8px] md:text-[10px] font-black text-amber-600 bg-amber-100 px-1.5 py-0.5 rounded">1. 訊息顯示區與播音鈕</span>
+                                            <button className="w-10 h-10 md:w-12 md:h-12 bg-emerald-500 rounded-xl flex items-center justify-center shrink-0 text-white shadow">
+                                                <svg className="w-5 h-5 md:w-6 md:h-6" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" strokeWidth="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                                            </button>
+                                            <div className="flex-1 h-10 md:h-12 bg-white border border-gray-200 rounded-xl flex items-center px-3 text-[10px] md:text-xs text-gray-500 text-left shadow-inner">
+                                                用鍵盤打出來的字會顯示在此...
+                                            </div>
+                                            <div className="w-10 h-10 md:w-12 md:h-12 flex flex-col gap-0.5 shrink-0">
+                                                <button className="flex-1 bg-amber-500 rounded-lg flex items-center justify-center text-white text-[8px] font-bold relative border border-amber-600 shadow">
+                                                    <span className="absolute top-0.5 left-0.5 bg-blue-600 text-white px-0.5 rounded-[4px] text-[6px]">2</span>
+                                                    <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 5H9l-7 7 7 7h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Z"></path><line x1="18" y1="9" x2="12" y2="15"></line><line x1="12" y1="9" x2="18" y2="15"></line></svg>
+                                                </button>
+                                                <button className="flex-1 bg-rose-500 rounded-lg flex items-center justify-center text-white text-[8px] font-bold relative border border-rose-600 shadow">
+                                                    <span className="absolute top-0.5 left-0.5 bg-blue-600 text-white px-0.5 rounded-[4px] text-[6px]">3</span>
+                                                    <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div className="border-2 border-green-500 bg-green-50/10 rounded-xl p-2 relative flex flex-col gap-1">
+                                            <span className="absolute top-1 left-2 text-[8px] md:text-[10px] font-black text-green-700 bg-green-100 px-1.5 py-0.5 rounded">4. 鍵盤區</span>
+                                            <div className="space-y-0.5 mt-6">
+                                                {KEYBOARD_LAYOUTS.zhuyin.map((row, rIdx) => (
+                                                    <div key={rIdx} className="grid grid-cols-11 gap-0.5">
+                                                        {row.map((char, cIdx) => (
+                                                            <button key={cIdx} className={`aspect-square bg-white border border-gray-200 rounded flex items-center justify-center font-black text-xs md:text-sm shadow-sm ${char === '' ? 'invisible' : ''}`}>
+                                                                {char === '一聲' ? 'ˊ' : char}
+                                                            </button>
+                                                        ))}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                            <div className="text-[9px] text-gray-500 text-left pl-1 mt-2 leading-tight">
+                                                ※ 點擊按鈕會逐字發音、點擊聲調會將一組的音完整念出來
+                                            </div>
+                                        </div>
+
+                                        <div className="flex gap-2 h-12 items-center">
+                                            <button className="flex-1 bg-blue-400 text-white rounded-xl flex flex-col items-center justify-center h-full text-[9px] font-bold shadow-md relative">
+                                                <span className="absolute top-0.5 left-0.5 bg-blue-600 text-white px-0.5 rounded-[4px] scale-[0.7] origin-top-left">5</span>
+                                                <svg className="w-4 h-4 mb-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+                                                切換鍵盤
+                                            </button>
+                                            <button className="flex-[3] bg-white border border-gray-300 rounded-xl flex items-center justify-center h-full font-bold text-xs shadow-md">
+                                                一聲
+                                            </button>
+                                            <button className="flex-1 bg-amber-600 text-white rounded-xl flex flex-col items-center justify-center h-full text-[9px] font-bold shadow-md relative">
+                                                <span className="absolute top-0.5 left-0.5 bg-red-600 text-white px-0.5 rounded-[4px] scale-[0.7] origin-top-left">6</span>
+                                                <svg className="w-4 h-4 mb-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
+                                                全螢幕
+                                            </button>
+                                            <button className="flex-1 bg-slate-500 text-white rounded-xl flex flex-col items-center justify-center h-full text-[9px] font-bold shadow-md relative">
+                                                <span className="absolute top-0.5 left-0.5 bg-slate-700 text-white px-0.5 rounded-[4px] scale-[0.7] origin-top-left">7</span>
+                                                <svg className="w-4 h-4 mb-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+                                                設定
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <ul className="list-disc pl-5 space-y-2.5 text-left">
+                                        <li className="leading-relaxed"><strong>1. 訊息顯示區與播音鈕：</strong>用鍵盤打出來的字會顯示在此，點擊播音鈕可再次讀出整句。</li>
+                                        <li className="leading-relaxed"><strong>2. 倒退鈕：</strong>逐字刪除顯示區的字。</li>
+                                        <li className="leading-relaxed"><strong>3. 清空鈕：</strong>清空顯示區文字。</li>
+                                        <li className="leading-relaxed"><strong>4. 鍵盤區：</strong>點擊按鈕會逐字發音、點擊聲調會將一組的音完整念出來。</li>
+                                        <li className="leading-relaxed"><strong>5. 切換鍵盤鈕：</strong>預設有注音、英文及數字鍵盤，可於後台額外選擇顯示日文、韓文鍵盤。</li>
+                                        <li className="leading-relaxed"><strong>6. 全螢幕按鈕：</strong>進入滿版無網址列模式，提供學生最專注的版面。再按一次可離開。<span className="text-amber-700">（iPhone 的 Safari 不支援此功能，請改用「加到主畫面」後從桌面圖示開啟，一樣是全螢幕。）</span></li>
+                                        <li className="leading-relaxed"><strong>7. 設定按鈕：</strong>前往後台進行個人化設定。</li>
+                                    </ul>
+                                </div>
+
+                                <div className="border-t border-gray-100 pt-5">
+                                    <h4 className="font-bold text-gray-800 text-base mb-3 border-l-4 border-blue-500 pl-2 flex justify-between items-center">
+                                        ⚙️ 後台區設定項目
+                                        <button 
+                                            onClick={() => speak("後台區設定項目共八項：一，把溝通板放到桌面，會自動判斷您用的是安卓、蘋果還是電腦，直接給對應的做法。二，開啟時的系統檢查提示，控制每次打開要不要顯示準備就緒的視窗。三，啟用語言鍵盤，可設定要顯示哪些語言的鍵盤。四，倒退與清空，設定這兩個按鍵的上下位置，以及清空後復原按鈕要顯示幾秒。反應較慢的使用者可以把復原時間調長一點。五，顯示與語音設定，包含顯示區字體大小、注音鍵盤字體大小、說話速度，以及各語言的語音引擎綁定，三個滑桿都要按確認才會套用。六，色彩主題，替換介面配色風格，其中有高對比黑黃配色可供弱視使用者選用。七，注音的發音，這一區可以不用設定，只有覺得某個注音唸起來怪怪的時候才需要進來調整，展開後每個符號都可以試聽、錄下自己的聲音，或匯入音檔。八，關於與授權說明。另外，設定區最下方有一顆快速跳到其他設定的按鈕，點開會出現兩排捷徑，選一個就直接跳過去，不必一直往下滑。所有設定都會自動記住，下次打開不用重設。", 'zhuyin')}
+                                            className="px-2 py-1 bg-emerald-600 text-white rounded text-[10px] font-bold shadow-sm"
+                                        >🔊 朗讀此段</button>
+                                    </h4>
+                                    <ul className="list-disc pl-5 space-y-2.5">
+                                        <li className="leading-relaxed"><strong>1. 把溝通板放到桌面：</strong>會自動判斷您用的是 Android、iPhone 還是電腦，直接給對應的做法。</li>
+                                        <li className="leading-relaxed"><strong>2. 開啟時的「系統檢查」提示：</strong>控制每次打開時要不要顯示準備就緒的視窗。</li>
+                                        <li className="leading-relaxed"><strong>3. 啟用語言鍵盤：</strong>可設定溝通板要顯示哪些語言的鍵盤。</li>
+                                        <li className="leading-relaxed"><strong>4. 倒退與清空：</strong>設定倒退與清空鍵的上下位置，以及清空後「復原」按鈕要顯示幾秒。<br/><span className="text-gray-500">反應較慢的使用者可以把復原時間調長，才來得及救回打好的內容。</span></li>
+                                        <li className="leading-relaxed"><strong>5. 顯示與語音設定：</strong>顯示區字體大小、注音鍵盤字體大小、說話速度，以及各語言的語音引擎綁定。<br/><span className="text-gray-500">三個滑桿都附預覽與數值，拉完要按「確認」才會套用，避免誤觸。</span></li>
+                                        <li className="leading-relaxed"><strong>6. 色彩主題：</strong>替換介面配色風格，含<strong>高對比(黑/黃)</strong>可供弱視使用者選用。</li>
+                                        <li className="leading-relaxed"><strong>7. 注音的發音：</strong><span className="text-emerald-700 font-bold">這一區可以不用設定</span>，只有覺得某個注音唸起來怪怪的時候才需要調整。<br/><span className="text-gray-500">展開後每個注音符號都可以<strong>試聽</strong>、<strong>直接在網頁裡錄下自己的聲音</strong>，也可以匯入現成的音檔。每一列會標示目前用的是自己錄的、網站附的音檔，還是手機語音。</span></li>
+                                        <li className="leading-relaxed"><strong>8. 關於與授權說明：</strong>網頁作者與授權條款。</li>
+                                        <li className="leading-relaxed text-blue-700"><strong>🔎 底部快捷欄：</strong>設定區最下方有一顆「快速跳到其他設定」的按鈕，點開會出現兩排捷徑，選一個就直接跳過去並自動收起，不必一直往下滑。按鈕上會顯示您目前看到的是哪一項。</li>
+                                        <li className="leading-relaxed text-emerald-700"><strong>💾 所有設定都會自動記住</strong>，下次打開不用重設。</li>
+                                    </ul>
+                                </div>
+                            </div>
+
+                            <button onClick={() => { stopSpeaking(); setIsGuideOpen(false); }} className="mt-6 w-full bg-teal-600 hover:bg-teal-700 text-white py-3 rounded-xl font-black transition-colors shadow-lg">
+                                了解，開始使用
+                            </button>
+                        </div>
+                    </div>
+                )}
+
+                <div ref={settingsScrollRef} className="flex-1 overflow-y-auto space-y-6 short:space-y-4 pb-6 short:pb-3 pr-2 mt-2 md:mt-0">
+                
+                {/* --- 安裝到桌面：自動判斷使用者的裝置，只顯示他需要看的那一種 --- */}
+                <section id="set-1" className="bg-white/60 p-5 short:p-4 rounded-2xl shadow-sm mb-6">
+                    <h3 className="text-2xl short:text-lg font-bold mb-1 border-b border-black/10 pb-2">
+                        1️⃣ 把溝通板放到桌面（離線使用）
+                    </h3>
+                    <p className="text-sm text-gray-600 mb-4 mt-2">
+                        目前偵測到您的裝置是：
+                        <strong className="text-blue-700">
+                            {PLATFORM.os === 'ios' ? ' iPhone / iPad' : PLATFORM.os === 'android' ? ' Android 手機或平板' : ' 電腦'}
+                        </strong>
+                        ，以下是最適合的做法。
+                    </p>
+
+                    <InstallGuide
+                        isInstalled={isInstalled}
+                        isStandalone={isStandalone}
+                        installPrompt={installPrompt}
+                        isInstalling={isInstalling}
+                        onInstall={handleInstall}
+                    />
+
+                    <button
+                        onClick={() => setShowOtherInstall(v => !v)}
+                        className="mt-3 text-sm text-blue-700 font-bold underline underline-offset-2"
+                    >
+                        {showOtherInstall ? '▾ 收起其他裝置的做法' : '▸ 我要教別人裝在其他裝置上'}
+                    </button>
+
+                    {showOtherInstall && (
+                        <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+                            <div className="bg-white rounded-xl p-4 border-2 border-blue-200">
+                                <p className="font-black text-blue-800 mb-2">🤖 Android 手機 / 電腦</p>
+                                <div className="text-gray-700 leading-relaxed">
+                                    用 Chrome 打開網頁，然後：
+                                    <ol className="list-decimal pl-5 mt-1 space-y-0.5">
+                                        <li>點右上角的「<strong>⋮</strong>」選單</li>
+                                        <li>選「<strong className="text-blue-700">安裝並建立捷徑</strong>」</li>
+                                        <li>接著會跳出兩個選項，選「<strong className="text-blue-700">安裝</strong>」</li>
+                                    </ol>
+                                </div>
+                                <p className="mt-2 bg-amber-50 border border-amber-300 rounded-lg p-2 text-xs text-amber-900 leading-relaxed">
+                                    ⚠️ 第 3 步<strong>千萬不要選「建立捷徑」</strong>。那只會在桌面放一個網頁捷徑，
+                                    不會出現在應用程式清單裡，開起來也還是像在開網頁。<br/>
+                                    <span className="text-amber-700">（不同版本的 Chrome 文字可能略有不同，原則是：看到「安裝」就選它。）</span>
+                                </p>
+                            </div>
+                            <div className="bg-white rounded-xl p-4 border-2 border-slate-200">
+                                <p className="font-black text-slate-700 mb-2">🍏 iPhone / iPad</p>
+                                <p className="text-gray-700 leading-relaxed">
+                                    一定要用 <strong>Safari</strong> 打開網頁，點最下面的「分享」圖示，往下滑點「<strong>加入主畫面</strong>」，再點右上角「新增」。
+                                </p>
+                            </div>
+                        </div>
+                    )}
+
+                    <p className="text-xs text-gray-500 mt-4 leading-relaxed">
+                        ※ 不管用哪一種方式，第一次都要有網路，讓溝通板把檔案存到裝置裡；之後就可以完全離線使用。
+                    </p>
+                </section>
+
+                <section id="set-2" className="bg-white/60 p-5 short:p-4 rounded-2xl short:rounded-xl shadow-sm mb-6 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                    <div>
+                        <h3 className="text-xl font-bold text-gray-800">2️⃣ 開啟時的「系統檢查」提示</h3>
+                        <p className="text-sm text-gray-600 mt-1">控制每次打開網頁時，是否要顯示準備就緒的視窗。<br/><span className="text-blue-600 font-bold">(若系統有更新，會強制顯示進度條不受此限)</span></p>
+                    </div>
+                    <button 
+                        onClick={toggleSettingShowSetup}
+                        className={`w-full sm:w-auto px-6 py-3 rounded-xl font-black text-white shadow-md active:scale-95 transition-all ${settingShowSetup ? 'bg-emerald-500 hover:bg-emerald-600' : 'bg-gray-400 hover:bg-gray-500'}`}
+                    >
+                        {settingShowSetup ? '目前：每次開啟會顯示' : '目前：已隱藏不顯示'}
+                    </button>
+                </section>
+
+                <section id="set-3" className="bg-white/60 p-5 short:p-3 rounded-2xl short:rounded-xl shadow-sm">
+                    <h3 className="text-2xl short:text-lg font-bold mb-4 short:mb-2 border-b border-black/10 pb-2">3️⃣ 啟用語言鍵盤</h3>
+                    <div className="flex flex-wrap gap-4 short:gap-2">
+                    {Object.entries(LANG_SETTINGS).map(([langKey, conf]) => {
+                        const isEnabled = enabledLanguages.includes(langKey);
+                        return (
+                        <button 
+                            key={langKey}
+                            onClick={() => {
+                            if (isEnabled && enabledLanguages.length > 1) {
+                                setEnabledLanguages(prev => prev.filter(l => l !== langKey));
+                                if (language === langKey) setLanguage(enabledLanguages.find(l => l !== langKey));
+                            } else if (!isEnabled) {
+                                setEnabledLanguages(prev => [...prev, langKey]);
+                            }
+                            }}
+                            className={`px-6 py-3 short:px-4 short:py-2 rounded-xl short:rounded-lg text-xl short:text-sm font-bold border-2 transition-all ${isEnabled ? 'bg-blue-500 text-white border-blue-600 shadow-md' : 'bg-gray-200 text-gray-500 border-gray-300'}`}
+                        >
+                            {conf.label} {isEnabled && <Check className="inline ml-1 w-5 h-5 short:w-4 short:h-4" />}
+                        </button>
+                        );
+                    })}
+                    </div>
+                </section>
+
+                <section id="set-4" className="bg-white/60 p-5 short:p-3 rounded-2xl short:rounded-xl shadow-sm">
+                    <h3 className="text-2xl short:text-lg font-bold mb-4 short:mb-2 border-b border-black/10 pb-2">4️⃣ 倒退與清空</h3>
+                    <div className="grid grid-cols-2 gap-4 p-1">
+                        <div 
+                            onClick={() => setButtonOrder('deleteFirst')}
+                            className={`p-4 rounded-xl border-4 flex flex-col items-center gap-3 transition-all cursor-pointer ${buttonOrder === 'deleteFirst' ? 'border-blue-500 bg-blue-50/50 shadow-lg' : 'border-gray-200 bg-white'}`}
+                        >
+                            <span className="font-bold text-base">倒退在上，清空在下</span>
+                            <div className="w-20 h-24 flex flex-col gap-1 bg-gray-100 p-2 rounded-lg border border-gray-300">
+                                <div className="flex-1 bg-amber-500 text-white rounded-lg flex flex-col items-center justify-center">
+                                    <Delete className="w-6 h-6" />
+                                </div>
+                                <div className="flex-1 bg-rose-500 text-white rounded-lg flex flex-col items-center justify-center">
+                                    <Trash2 className="w-6 h-6" />
+                                </div>
+                            </div>
+                        </div>
+                        <div 
+                            onClick={() => setButtonOrder('trashFirst')}
+                            className={`p-4 rounded-xl border-4 flex flex-col items-center gap-3 transition-all cursor-pointer ${buttonOrder === 'trashFirst' ? 'border-blue-500 bg-blue-50/50 shadow-lg' : 'border-gray-200 bg-white'}`}
+                        >
+                            <span className="font-bold text-base">清空在上，倒退在下</span>
+                            <div className="w-20 h-24 flex flex-col gap-1 bg-gray-100 p-2 rounded-lg border border-gray-300">
+                                <div className="flex-1 bg-rose-500 text-white rounded-lg flex flex-col items-center justify-center">
+                                    <Trash2 className="w-6 h-6" />
+                                </div>
+                                <div className="flex-1 bg-amber-500 text-white rounded-lg flex flex-col items-center justify-center">
+                                    <Delete className="w-6 h-6" />
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="mt-5 pt-4 border-t-2 border-dashed border-gray-300">
+                        <p className="text-lg font-bold mb-1">清空後的「復原」按鈕要顯示多久？</p>
+                        <p className="text-sm text-gray-600 mb-3 leading-relaxed">
+                            不小心按到「清空」時，顯示區右下角會出現一顆小小的「↩ 復原」，按下去可以把內容救回來。
+                            <strong>反應或操作較慢的使用者建議調長一點</strong>，才來得及反應。
+                        </p>
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                            {[
+                                { v: 3,  label: '3 秒',      note: '很快消失' },
+                                { v: 5,  label: '5 秒',      note: '預設' },
+                                { v: 10, label: '10 秒',     note: '比較從容' },
+                                { v: 0,  label: '不自動消失', note: '打字才收起' },
+                            ].map(opt => (
+                                <button
+                                    key={opt.v}
+                                    onClick={() => setUndoSeconds(opt.v)}
+                                    className={`py-3 px-2 rounded-xl border-2 font-bold transition-all active:scale-95 ${
+                                        undoSeconds === opt.v
+                                            ? 'bg-blue-600 text-white border-blue-700 shadow'
+                                            : 'bg-white text-gray-700 border-gray-300'
+                                    }`}
+                                >
+                                    {opt.label}
+                                    <span className="block text-xs font-normal opacity-80 mt-0.5">{opt.note}</span>
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+
+                </section>
+
+                <section id="set-5" className="bg-white/60 p-5 short:p-3 rounded-2xl short:rounded-xl shadow-sm">
+                    <div className="flex justify-between items-center mb-4 short:mb-2 border-b border-black/10 pb-2">
+                        <h3 className="text-2xl short:text-lg font-bold">5️⃣ 顯示與語音設定</h3>
+                    </div>
+                    
+                    <div className="space-y-6 short:space-y-3">
+                        <div className="bg-black/5 p-4 short:p-3 rounded-xl short:rounded-lg">
+                            <div className="flex justify-between items-end mb-3 short:mb-1">
+                                <label className="block text-lg short:text-base font-bold">
+                                    顯示區字體大小：
+                                </label>
+                                <button onClick={() => { setDisplayFontSize(14); setPendingFontSize(14); }} className="text-sm short:text-xs bg-gray-300 hover:bg-gray-400 text-gray-800 px-3 py-1.5 rounded-lg font-bold">恢復預設</button>
+                            </div>
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 short:gap-2">
+                                <div className="flex flex-1 items-center gap-2 min-w-[200px]">
+                                    <span className="text-lg font-bold text-gray-500 shrink-0">小</span>
+                                    <input type="range" min="10" max="80" step="2" value={pendingFontSize} onChange={(e) => setPendingFontSize(parseInt(e.target.value))} className="flex-1 h-3 rounded-lg appearance-none bg-gray-300 outline-none" />
+                                    <span className="text-lg font-bold text-gray-500 shrink-0">大</span>
+                                    <span className="text-2xl font-black w-12 text-center text-blue-600 bg-white rounded-xl shadow-inner py-1 shrink-0">{pendingFontSize}</span>
+                                </div>
+                                <button 
+                                    onClick={() => setDisplayFontSize(pendingFontSize)}
+                                    disabled={displayFontSize === pendingFontSize}
+                                    className={`px-4 py-2 rounded-lg font-bold shadow-md transition-all shrink-0 text-center ${displayFontSize === pendingFontSize ? 'bg-gray-300 text-gray-500 cursor-not-allowed' : 'bg-blue-600 text-white active:scale-95'}`}
+                                >
+                                    確認更改
+                                </button>
+                            </div>
+                            <div className="mt-3 bg-white border-2 border-dashed border-gray-300 rounded-xl p-3">
+                                <p className="text-xs font-bold text-gray-500 mb-1">預覽（目前套用中：{displayFontSize}）</p>
+                                <div className="font-bold tracking-widest text-gray-800 break-words" style={{ fontSize: `${pendingFontSize}px`, lineHeight: 1.4 }}>
+                                    ㄨㄛˇ ㄧㄠˋ ㄏㄜ ㄕㄨㄟˇ
+                                </div>
+                            </div>
+                        </div>
+
+
+                        <div className="p-4 short:p-3 bg-white border border-gray-200 rounded-xl shadow-sm">
+                            <div className="flex justify-between items-end mb-3">
+                                <label className="block text-lg font-bold">一般注音鍵盤字體大小：</label>
+                                <button
+                                    onClick={() => { setPendingKeyboardFontSize(20); setKeyboardFontSize(20); }}
+                                    className="text-sm bg-gray-300 hover:bg-gray-400 text-gray-800 px-3 py-1 rounded-lg font-bold"
+                                >恢復預設(20)</button>
+                            </div>
+                            <div className="flex items-center gap-3 bg-gray-50 p-3 rounded-xl border border-gray-100">
+                                <span className="text-lg font-bold text-gray-500 shrink-0">小</span>
+                                <input
+                                    type="range" min="12" max={keyboardMax} step="1"
+                                    value={pendingKeyboardFontSize}
+                                    onChange={(e) => setPendingKeyboardFontSize(parseInt(e.target.value))}
+                                    className="flex-1 h-3 rounded-lg appearance-none bg-gray-300 outline-none"
+                                />
+                                <span className="text-lg font-bold text-gray-500 shrink-0">大</span>
+                                <span className="text-2xl font-black w-16 text-center text-blue-600 bg-white rounded-xl shadow-inner py-1 shrink-0">{pendingKeyboardFontSize}</span>
+                            </div>
+                            <button
+                                onClick={() => setKeyboardFontSize(pendingKeyboardFontSize)}
+                                disabled={keyboardFontSize === pendingKeyboardFontSize}
+                                className={`w-full mt-3 py-3 rounded-xl font-bold shadow-sm transition-all ${keyboardFontSize === pendingKeyboardFontSize ? 'bg-gray-200 text-gray-500' : 'bg-blue-600 text-white active:scale-95'}`}
+                            >{keyboardFontSize === pendingKeyboardFontSize ? '已套用' : '確認更改鍵盤字體'}</button>
+                            <div className="mt-3 bg-gray-50 border-2 border-dashed border-gray-300 rounded-xl p-3">
+                                <p className="text-xs font-bold text-gray-500 mb-2">預覽（目前套用中：{keyboardFontSize}）</p>
+                                <div className="flex gap-2 w-full">
+                                    {['ㄅ', 'ㄆ', 'ㄇ', 'ㄈ'].map(k => (
+                                        <div key={k} className="key-cell flex-1 basis-0 min-w-0 h-16 rounded-xl bg-white border-2 border-gray-300 shadow flex items-center justify-center overflow-hidden">
+                                            <span className="block w-full text-center leading-none font-extrabold text-gray-800 overflow-hidden"
+                                                style={{ fontSize: `min(${pendingKeyboardFontSize}px, 90cqh, 90cqw)` }}>{k}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                                <p className="text-xs text-gray-500 mt-2">※ 按鍵大小會隨螢幕變動，這裡只呈現字的相對大小。</p>
+                            </div>
+                        </div>
+
+                        <div className="p-4 short:p-3 bg-white border border-gray-200 rounded-xl shadow-sm">
+                            <div className="flex justify-between items-end mb-3">
+                                <label className="block text-lg font-bold">說話速度：</label>
+                                <button onClick={() => { setPendingTtsRate(1.0); setTtsRate(1.0); }} className="text-sm bg-gray-300 hover:bg-gray-400 text-gray-800 px-3 py-1 rounded-lg font-bold">恢復預設</button>
+                            </div>
+                            <div className="flex items-center gap-3 bg-gray-50 p-3 rounded-xl border border-gray-100">
+                                <span className="text-lg font-bold text-gray-500 shrink-0">慢</span>
+                                <input type="range" min="0.5" max="1.5" step="0.1" value={pendingTtsRate}
+                                    onChange={(e) => setPendingTtsRate(parseFloat(e.target.value))}
+                                    className="flex-1 h-3 rounded-lg appearance-none bg-gray-300 outline-none" />
+                                <span className="text-lg font-bold text-gray-500 shrink-0">快</span>
+                                <span className="text-2xl font-black w-16 text-center text-blue-600 bg-white rounded-xl shadow-inner py-1 shrink-0">{pendingTtsRate.toFixed(1)}</span>
+                            </div>
+                            <div className="flex gap-2 mt-3">
+                                <button
+                                    onClick={() => speak('這是現在的說話速度', 'zhuyin', pendingTtsRate / ttsRate)}
+                                    className="flex-1 bg-emerald-600 text-white py-3 rounded-xl font-bold shadow-sm active:scale-95"
+                                >🔊 試聽這個速度</button>
+                                <button
+                                    onClick={() => setTtsRate(pendingTtsRate)}
+                                    disabled={ttsRate === pendingTtsRate}
+                                    className={`flex-1 py-3 rounded-xl font-bold shadow-sm transition-all ${ttsRate === pendingTtsRate ? 'bg-gray-200 text-gray-500' : 'bg-blue-600 text-white active:scale-95'}`}
+                                >{ttsRate === pendingTtsRate ? '已套用' : '確認更改速度'}</button>
+                            </div>
+                            <p className="text-sm text-gray-500 mt-2">目前套用中：{ttsRate.toFixed(1)}。調慢一點，孩子比較聽得清楚每個音。</p>
+                        </div>
+
+                        <div className="bg-black/5 p-4 short:p-3 rounded-xl space-y-6 short:space-y-3">
+                            {allLangKeys.map(langKey => {
+                            const conf = LANG_SETTINGS[langKey];
+                            const filteredVoices = getFilteredVoices(conf.prefix, voices);
+                            const hasVoices = filteredVoices.length > 0;
+                            const currentSelectedValue = voiceSettings[langKey] || (hasVoices ? filteredVoices[0].voiceURI : '');
+
+                            return (
+                                <div key={langKey} className="pb-4 short:pb-2 border-b border-gray-300/50 last:border-0 last:pb-0">
+                                <label className="block text-lg font-bold mb-2 text-indigo-800">{conf.name}綁定引擎：</label>
+                                <div className="flex gap-3">
+                                    <select 
+                                    value={currentSelectedValue} 
+                                    onChange={(e) => setVoiceSettings(p => ({...p, [langKey]: e.target.value}))} 
+                                    className="flex-1 p-3 rounded-xl bg-white border border-gray-300 outline-none shadow-sm cursor-pointer"
+                                    disabled={!hasVoices}
+                                    >
+                                    {!hasVoices && <option value="">⚠️ 系統未安裝{conf.name}包</option>}
+                                    {filteredVoices.map(v => <option key={v.voiceURI} value={v.voiceURI}>{v.name}</option>)}
+                                    </select>
+                                    <button 
+                                    onClick={() => handleTestVoice(langKey)}
+                                    disabled={!hasVoices}
+                                    className="px-6 py-3 bg-emerald-500 disabled:bg-gray-400 text-white font-bold rounded-xl shadow active:scale-95 flex items-center gap-2"
+                                    >
+                                    <Volume2 className="w-5 h-5" /> 試聽
+                                    </button>
+                                </div>
+                                </div>
+                            );
+                            })}
+                        </div>
+                    </div>
+                </section>
+
+                <section id="set-6" className="bg-white/60 p-5 short:p-3 rounded-2xl shadow-sm">
+                    <h3 className="text-2xl short:text-lg font-bold mb-4 border-b border-black/10 pb-2">6️⃣ 色彩主題</h3>
+                    <div className="flex flex-col md:flex-row gap-4 short:gap-2">
+                    {Object.entries(THEMES).map(([key, t]) => (
+                        <button 
+                        key={key} onClick={() => setTheme(key)}
+                        className={`flex-1 py-4 short:py-2 rounded-xl text-xl font-bold border-4 transition-all ${t.bg} ${t.text} ${theme === key ? 'border-blue-500 shadow-lg' : 'border-transparent'}`}
+                        >
+                        {t.name} {theme === key && <Check className="inline ml-2 w-5 h-5" />}
+                        </button>
+                    ))}
+                    </div>
+                </section>
+
+                <section id="set-7" className="bg-white/60 p-5 short:p-3 rounded-2xl shadow-sm">
+                    <h3 className="text-2xl short:text-lg font-bold mb-2 border-b border-black/10 pb-2">7️⃣ 注音的發音</h3>
+
+                    <div className="bg-white border-2 border-gray-300 rounded-xl p-3 mb-3">
+                        <p className="font-black text-gray-800 mb-1">🔧 按了完全沒有聲音？</p>
+                        <p className="text-xs text-gray-600 mb-2 leading-relaxed">
+                            按下面的按鈕會試唸幾次「測試」，確認這台裝置的發音是否正常。
+                            過程大約 10 秒，請先把音量開大。
+                        </p>
+                        <button
+                            onClick={runVoiceDiag}
+                            disabled={diagBusy}
+                            className={`w-full py-3 rounded-xl font-black shadow-sm active:scale-95 transition-all ${diagBusy ? 'bg-gray-300 text-gray-500' : 'bg-gray-700 text-white'}`}
+                        >{diagBusy ? '檢查中，請聽…' : '開始檢查發音'}</button>
+
+                        {voiceDiag && (
+                            <>
+                                {voiceDiag.ok ? (
+                                    <div className="mt-2 bg-emerald-50 border-2 border-emerald-500 rounded-xl p-3">
+                                        <p className="font-black text-emerald-800 text-base">✅ 發音功能正常</p>
+                                        <p className="text-sm text-emerald-800 mt-1 leading-relaxed">
+                                            這台裝置可以正常發音，<strong>放心使用就好</strong>。<br/>
+                                            如果剛才沒聽到聲音，請檢查手機的<strong>媒體音量</strong>、
+                                            側邊的<strong>靜音鍵</strong>，以及有沒有連著<strong>藍牙耳機</strong>。
+                                        </p>
+                                    </div>
+                                ) : (
+                                    <div className="mt-2 bg-amber-50 border-2 border-amber-500 rounded-xl p-3">
+                                        <p className="font-black text-amber-900 text-base">⚠️ 這台裝置好像無法發音</p>
+                                        <p className="text-sm text-amber-900 mt-1 leading-relaxed">
+                                            {voiceDiag.zhCount === 0
+                                                ? <>手機裡<strong>找不到中文發音檔</strong>。請到手機「設定」搜尋<strong>「文字轉語音」</strong>，下載中文（台灣）語音，再回來重新打開溝通板。</>
+                                                : <>語音檔有裝，但發不出聲音。請先確認<strong>媒體音量</strong>與<strong>靜音鍵</strong>，並把手機重新開機試試看。</>}
+                                        </p>
+                                    </div>
+                                )}
+
+                                <details className="mt-2">
+                                    <summary className="text-xs text-gray-500 cursor-pointer">詳細資料（回報問題時用）</summary>
+                                    <pre className="bg-gray-900 text-green-300 text-[11px] p-2 rounded-lg mt-1 whitespace-pre-wrap break-all leading-relaxed max-h-64 overflow-y-auto">{voiceDiag.detail}</pre>
+                                    <button
+                                        onClick={() => { try { navigator.clipboard.writeText(voiceDiag.detail); setRecordMsg('📋 已複製，可以貼給協助您的人'); } catch (e) {} }}
+                                        className="w-full mt-1 py-2 rounded-xl font-bold bg-white border-2 border-gray-400 text-gray-700 active:scale-95 text-sm"
+                                    >📋 複製詳細資料</button>
+                                </details>
+                            </>
+                        )}
+                    </div>
+
+                    <div className="bg-sky-50 border-2 border-sky-300 rounded-xl p-3 mb-4">
+                        <p className="font-black text-sky-900 mb-1">😊 這一區可以不用設定</p>
+                        <p className="text-sm text-sky-800 leading-relaxed">
+                            預設值已經是最好的設定了，<strong>直接使用就可以</strong>。
+                            只有在您覺得某個注音「唸起來怪怪的」時，才需要進來調整。
+                        </p>
+                    </div>
+
+                    <div className="bg-white border-2 border-gray-300 rounded-xl p-3 mb-3">
+                        <p className="font-black text-gray-800 mb-1">單一注音符號要用哪種聲音？</p>
+                        <p className="text-xs text-gray-600 mb-2 leading-relaxed">
+                            這只影響「按下一個注音符號」當下聽到的聲音。
+                            <strong>按下聲調時唸出的完整音節，一律由手機語音唸，不受這裡影響。</strong>
+                        </p>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                            <button
+                                onClick={() => setUseAudioFiles(true)}
+                                className={`flex-1 py-3 px-3 rounded-xl font-bold border-2 transition-all ${useAudioFiles ? 'bg-emerald-600 text-white border-emerald-700 shadow' : 'bg-white text-gray-700 border-gray-300'}`}
+                            >
+                                優先用錄音或網站音檔<span className="block text-xs font-normal opacity-80">有音檔就用，沒有才用手機語音</span>
+                            </button>
+                            <button
+                                onClick={() => setUseAudioFiles(false)}
+                                className={`flex-1 py-3 px-3 rounded-xl font-bold border-2 transition-all ${!useAudioFiles ? 'bg-emerald-600 text-white border-emerald-700 shadow' : 'bg-white text-gray-700 border-gray-300'}`}
+                            >
+                                一律用手機語音<span className="block text-xs font-normal opacity-80">整體音色一致，但單一符號較不準</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* ---- 一份清單搞定：試聽、錄音、改字都在同一列 ---- */}
+                    <div className="bg-emerald-50 border-2 border-emerald-400 rounded-xl p-3">
+                        <p className="font-black text-emerald-900 mb-1">
+                            🎤 逐一調整每個注音的唸法
+                            <span className="block text-xs font-bold text-gray-600 mt-0.5">（沒特別需要的話，這裡完全不用動）</span>
+                        </p>
+                        <p className="text-xs text-emerald-800 leading-relaxed mb-3">
+                            手機的語音引擎只會唸「國字」，但國語裡<strong>沒有「ㄅㄜ」這種音節</strong>
+                            （ㄅㄆㄇㄈ 這類唇音只能配ㄛ），所以 ㄅ 交給手機唸永遠只會是「ㄅㄛ」。
+                            <strong className="text-emerald-700">想要完全正確的唸法，唯一的辦法是自己錄音。</strong>
+                            只錄 ㄅㄆㄇㄈㄖㄛㄜㄝㄟㄞ 這幾個就很有幫助（這些用國字比較難唸出正確的單音），沒錄的會自動用網站附的音檔或手機語音。
+                        </p>
+
+                        <div className="flex flex-wrap gap-2 mb-2">
+                            <button
+                                onClick={() => {
+                                    const next = !showVoiceList;
+                                    setShowVoiceList(next);
+                                    if (next && siteAudio === null) probeSiteAudio();
+                                }}
+                                className="px-4 py-2.5 rounded-xl font-black text-white bg-emerald-700 shadow active:scale-95 transition-all"
+                            >
+                                {showVoiceList ? '▾ 收起 37 個符號' : '▸ 展開 37 個符號'}
+                            </button>
+                            <label className="px-4 py-2.5 rounded-xl font-bold bg-white border-2 border-emerald-500 text-emerald-800 cursor-pointer active:scale-95 transition-all">
+                                📁 匯入音檔（檔名用 ㄅ.wav 即可）
+                                <input type="file" accept="audio/*" multiple className="hidden"
+                                    onChange={(e) => importClips(e.target.files)} />
+                            </label>
+                        </div>
+
+                        {recordMsg && (
+                            <div className="flex justify-between items-start gap-2 bg-white border-2 border-gray-400 rounded-xl p-2.5 mb-2">
+                                <p className="text-sm font-bold text-gray-800">{recordMsg}</p>
+                                <button
+                                    onClick={() => setRecordMsg('')}
+                                    className="shrink-0 px-2 py-0.5 rounded-lg bg-gray-100 border border-gray-400 text-gray-600 text-xs font-bold"
+                                >✕</button>
+                            </div>
+                        )}
+
+                        {importResult && (
+                            <div className={`rounded-xl p-3 mb-2 border-2 ${importResult.skip.length ? 'bg-amber-50 border-amber-500' : 'bg-emerald-50 border-emerald-500'}`}>
+                                <div className="flex justify-between items-start gap-2 mb-1">
+                                    <p className="font-black text-gray-800">
+                                        {importResult.ok > 0
+                                            ? `✅ 成功匯入 ${importResult.ok} 個`
+                                            : '⚠️ 沒有任何檔案匯入成功'}
+                                    </p>
+                                    <button
+                                        onClick={() => setImportResult(null)}
+                                        className="shrink-0 px-2 py-0.5 rounded-lg bg-white border border-gray-400 text-gray-600 text-xs font-bold"
+                                    >✕ 關閉</button>
+                                </div>
+                                {importResult.skip.length > 0 && (
+                                    <div className="text-xs text-amber-900 leading-relaxed">
+                                        <p className="font-bold mb-1">
+                                            以下 {importResult.skip.length} 個檔名認不出對應的注音，已略過：
+                                        </p>
+                                        <ul className="bg-white rounded-lg p-2 border border-amber-300 space-y-0.5 max-h-40 overflow-y-auto">
+                                            {importResult.skip.map((n, i) => (
+                                                <li key={i} className="font-mono break-all">・{n}</li>
+                                            ))}
+                                        </ul>
+                                        <p className="mt-1">
+                                            請把檔名改成 <code className="bg-white px-1 rounded font-bold">ㄅ.wav</code> 這種形式（一個檔案對應一個注音）再匯入一次。
+                                        </p>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        <div className="bg-white border border-gray-300 rounded-lg p-2.5 mb-2 text-xs text-gray-700 leading-relaxed">
+                            <p className="font-bold text-gray-800 mb-1">📁 匯入音檔的規則</p>
+                            <p>
+                                <strong>支援格式：</strong>wav、mp3、m4a、ogg（建議用 <strong>wav</strong>，相容性最好）。
+                            </p>
+                            <p className="mt-1">
+                                <strong>檔名怎麼取都可以，下面三種都認得：</strong>
+                            </p>
+                            <ul className="mt-1 space-y-0.5 pl-1">
+                                <li>✅ <strong className="text-emerald-800">最簡單：直接用注音符號</strong> → <code className="bg-emerald-50 px-1 rounded font-bold">ㄅ.wav</code>、<code className="bg-emerald-50 px-1 rounded font-bold">ㄓ.wav</code></li>
+                                <li>✅ 用英文代號 → <code className="bg-gray-100 px-1 rounded font-bold">b.wav</code>、<code className="bg-gray-100 px-1 rounded font-bold">zh.wav</code>（代號標在下方每個符號旁）</li>
+                                <li>✅ 前後有編號或說明也行 → <code className="bg-gray-100 px-1 rounded">01-ㄅ.wav</code>、<code className="bg-gray-100 px-1 rounded">ㄅ 玻.wav</code></li>
+                            </ul>
+                            <p className="mt-1 text-gray-500">
+                                大小寫不拘。一次可以選多個檔案，認不出來的會列出檔名告訴您。
+                            </p>
+                            <p className="mt-1 text-amber-700">
+                                ⚠️ 檔名裡<strong>只能出現一個注音符號</strong>。像 <code className="bg-amber-50 px-1 rounded">ㄅㄛ.wav</code> 有兩個，
+                                系統無法判斷您要指定哪一個，會略過不匯入。
+                            </p>
+                            <p className="mt-1 text-amber-700">
+                                ※ 錄好或匯入的聲音<strong>只存在這台裝置</strong>，換手機要重新錄或重新匯入。
+                            </p>
+                        </div>
+
+                        {showVoiceList && (
+                            <>
+                                <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs mb-2 bg-white rounded-lg p-2 border border-gray-200">
+                                    <span className="font-bold text-gray-600 w-full">目前用哪種聲音：</span>
+                                    <span className="text-emerald-700 font-bold">🎤 我錄的</span>
+                                    <span className="text-violet-700 font-bold">📥 匯入的</span>
+                                    <span className="text-blue-700 font-bold">📄 網站音檔</span>
+                                    <span className="text-gray-500 font-bold">🔉 手機語音</span>
+                                </div>
+
+                                {(Object.keys(userClips).length > 0 || Object.keys(soloOverrides || {}).length > 0) && (
+                                    <div className="flex flex-wrap gap-2 mb-2">
+                                        {Object.keys(userClips).length > 0 && (
+                                            <button
+                                                onClick={() => setClearVoiceConfirm(true)}
+                                                className="px-3 py-2 rounded-xl font-bold bg-white border-2 border-rose-400 text-rose-700 active:scale-95 text-sm"
+                                            >🗑 刪除我放進來的全部 {Object.keys(userClips).length} 段</button>
+                                        )}
+                                        {Object.keys(soloOverrides || {}).length > 0 && (
+                                            <button
+                                                onClick={() => setSoloOverrides({})}
+                                                className="px-3 py-2 rounded-xl font-bold bg-white border-2 border-gray-400 text-gray-700 active:scale-95 text-sm"
+                                            >把改過的字全部還原</button>
+                                        )}
+                                    </div>
+                                )}
+
+                                {siteAudio && Object.keys(siteAudio).length > 0 && (
+                                    <p className="text-xs bg-blue-50 border border-blue-300 rounded-lg p-2 mb-2 text-blue-900 leading-relaxed">
+                                        📄 網站上有 <strong>{Object.keys(siteAudio).length}</strong> 個音檔，
+                                        已經跟著溝通板一起存進這台裝置，<strong>沒有網路也會用這些音檔發音</strong>。
+                                    </p>
+                                )}
+
+                                {probing && (
+                                    <p className="text-sm font-bold text-gray-600 mb-2">正在檢查網站上有哪些音檔…</p>
+                                )}
+
+                                <div className="space-y-2">
+                                    {Object.keys(ZHUYIN_SOLO).map(sym => {
+                                        const nm = ZHUYIN_AUDIO_NAME[sym];
+                                        const clip = userClips[nm];
+                                        const mine = !!clip;
+                                        const site = !!(siteAudio && siteAudio[nm]);
+                                        const rec = recordingSym === sym;
+                                        const usingAudio = useAudioFiles && (mine || site);
+                                        // 四種來源：我錄的 / 匯入的 / 網站附的 / 手機語音
+                                        const src = !useAudioFiles ? 'tts'
+                                            : (mine ? (clip.src === 'imp' ? 'imp' : 'rec')
+                                            : site ? 'site' : 'tts');
+                                        const badge = {
+                                            rec:  '🎤 我錄的',
+                                            imp:  '📥 匯入的',
+                                            site: '📄 網站音檔',
+                                            tts:  '🔉 手機語音'
+                                        }[src];
+                                        const tone = {
+                                            rec:  'bg-white border-emerald-500',
+                                            imp:  'bg-white border-violet-400',
+                                            site: 'bg-white border-blue-400',
+                                            tts:  'bg-white border-gray-200'
+                                        }[src];
+                                        const txt = {
+                                            rec:  'text-emerald-700',
+                                            imp:  'text-violet-700',
+                                            site: 'text-blue-700',
+                                            tts:  'text-gray-500'
+                                        }[src];
+                                        const val = (soloOverrides && soloOverrides[sym]) || ZHUYIN_SOLO[sym];
+                                        const changed = !!(soloOverrides && soloOverrides[sym]);
+                                        return (
+                                            <div key={sym} className={`rounded-xl p-2 border-2 overflow-hidden ${rec ? 'bg-rose-50 border-rose-500' : tone}`}>
+                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                    <span className="text-3xl font-black w-9 text-center shrink-0">{sym}</span>
+                                                    <span className="text-[10px] flex-1 min-w-[4.5rem] leading-tight">
+                                                        <span className="text-gray-500">{sym}.wav 或<br/>{nm}.wav</span><br/>
+                                                        <span className={txt + ' font-bold'}>{badge}</span>
+                                                    </span>
+                                                    <button
+                                                        onClick={() => {
+                                                            stopSpeaking();
+                                                            if (useAudioFiles && hasClip(sym)) playZhuyinAudio(sym).then(ok => { if (!ok) speak(val, 'zhuyin', 1.15); });
+                                                            else speak(val, 'zhuyin', 1.15);
+                                                        }}
+                                                        className="shrink-0 bg-emerald-600 text-white px-2.5 py-2 rounded-lg font-bold text-sm"
+                                                        aria-label={'試聽 ' + sym}
+                                                    >🔊 試聽</button>
+                                                    <button
+                                                        onClick={() => rec ? stopRecording() : startRecording(sym)}
+                                                        className={`shrink-0 px-2.5 py-2 rounded-lg font-bold text-white text-sm ${rec ? 'bg-rose-600' : 'bg-gray-700'}`}
+                                                        aria-label={(rec ? '停止錄音 ' : '錄音 ') + sym}
+                                                    >{rec ? '⏹ 停止' : '🎤 錄音'}</button>
+                                                    {mine && (
+                                                        <button
+                                                            onClick={() => deleteClip(nm)}
+                                                            className="shrink-0 bg-gray-200 text-gray-700 px-2.5 py-2 rounded-lg font-bold"
+                                                            aria-label={'刪除 ' + sym + ' 的錄音'}
+                                                        >🗑</button>
+                                                    )}
+                                                </div>
+
+                                                {/* 有錄音時改字沒有作用，所以只在用手機語音時才顯示 */}
+                                                {!usingAudio && (
+                                                    <div className="flex items-center gap-2 mt-2 pl-1">
+                                                        <span className="text-[11px] text-gray-500 shrink-0">手機會唸這個字：</span>
+                                                        <input
+                                                            type="text"
+                                                            value={val}
+                                                            maxLength={3}
+                                                            onChange={(e) => {
+                                                                const v = e.target.value.trim();
+                                                                setSoloOverrides(prev => {
+                                                                    const next = { ...(prev || {}) };
+                                                                    if (!v || v === ZHUYIN_SOLO[sym]) delete next[sym];
+                                                                    else next[sym] = v;
+                                                                    return next;
+                                                                });
+                                                            }}
+                                                            className={`w-14 text-center text-xl font-black border-2 rounded-lg py-0.5 bg-white outline-none focus:border-blue-500 ${changed ? 'border-amber-500' : 'border-gray-300'}`}
+                                                        />
+                                                        <span className="text-[11px] text-gray-500 leading-tight">
+                                                            可換成同音字試試看
+                                                            {changed && <span className="text-amber-700 font-bold">（已改過）</span>}
+                                                        </span>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+
+                                <div className="flex flex-wrap gap-2 mt-3">
+                                </div>
+
+                                <p className="text-xs text-gray-500 mt-3 leading-relaxed">
+                                    ※ 有幾個音國語裡<strong>找不到完全對應的字</strong>，只能用最接近的：
+                                    ㄈ、ㄉ、ㄊ、ㄌ、ㄜ、ㄖ（聲調略有差異）與 ㄛ、ㄟ、ㄥ（用字冷僻或有破音，部分手機可能唸錯）。
+                                    這幾個換字幫助有限，<strong>錄音才能真正解決</strong>。
+                                </p>
+                            </>
+                        )}
+
+                    </div>
+                </section>
+
+                {/* --- 關於與授權說明 --- */}
+                <section id="set-8" className="bg-white/60 p-5 short:p-3 rounded-2xl short:rounded-xl shadow-sm opacity-90">
+                    <h3 className="text-xl md:text-2xl short:text-lg font-bold mb-3 short:mb-1 border-b border-black/10 pb-2">8️⃣ 關於與授權說明</h3>
+                    <p className="text-base md:text-lg short:text-sm leading-relaxed text-gray-800">
+                    本網頁功能與介面概念啟發自「有聲注音溝通板 v1.0.5 安卓版app」，我們透過全新網頁技術完全重構程式碼並新增多項無障礙功能，旨在為低口語、無口語的需求者打造一座與世界溝通的無障礙橋樑。<br /><br />
+                    <strong>網頁作者：</strong>特教老師 劉芷均 與 Gemini、Claude AI 協作。<br />
+                    <strong>授權與分享規範：</strong>本工具免費開放給有需要的家庭，以及教育、醫療、長照等相關工作者使用。
+                    <strong>本溝通板網頁</strong>（程式碼、介面設計與文字內容）採用
+                    「<a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh_TW" target="_blank" rel="noopener" className="text-blue-700 underline">創用CC 姓名標示-非商業性-相同方式分享 4.0 (CC BY-NC-SA 4.0)</a>」授權條款。<br />
+
+                    <strong>注音發音音檔：</strong>出自教育部《國語注音符號手冊》數位版（教育部終身教育司，
+                    <a href="https://language.moe.gov.tw/001/Upload/files/site_content/M0001/juyin/index.html" target="_blank" rel="noopener" className="text-blue-700 underline">原始網址</a>），
+                    依「<a href="https://creativecommons.org/licenses/by/4.0/deed.zh_TW" target="_blank" rel="noopener" className="text-blue-700 underline">創用CC 姓名標示 4.0 國際 (CC BY 4.0)</a>」授權條款使用，
+                    並已為本工具裁切靜音段與統一音量。<br />
+                    <span className="text-sm text-gray-600">
+                    ※ 這些音檔<strong>維持其原有的 CC BY 4.0 授權</strong>，不因併入本網頁而改變。
+                    若您單獨取用這些音檔，請直接遵循教育部的授權條款，並標示教育部為來源。
+                    </span><br />
+
+                    <strong>使用者自行錄製或匯入的聲音：</strong>屬於錄製者本人所有，僅儲存在該使用者的裝置中，不會上傳、不會被本網頁作者取得。<br />
+                    <span className="block mt-3 p-3 bg-blue-50/70 rounded-lg text-sm md:text-base border border-blue-200">
+                        💡 <strong>簡單來說：</strong>歡迎大家免費使用、分享或修改此網頁來幫助更多人！但請務必註明原網頁作者，且任何修改後的新版本也必須維持免費公益，<strong>嚴禁任何形式之商業營利行為</strong>。
+                        <span className="block mt-2 text-sm text-gray-700">
+                        （上述限制指的是<strong>這個網頁本身</strong>。教育部的注音音檔另有較寬鬆的授權，不受此限。）
+                        </span>
+                    </span>
+                    </p>
+                </section>
+
+                </div>
+
+                {/* --- 底部快捷欄（收合式）：點開後兩排，選完自動收起 --- */}
+                <div className="shrink-0 mt-2 short:mt-1">
+                    {shortcutOpen && (
+                        <div className="grid grid-cols-4 gap-1.5 mb-1.5 bg-white/95 backdrop-blur border-2 border-blue-200 rounded-2xl short:rounded-xl p-2 shadow-lg">
+                            {SETTING_SHORTCUTS.map(item => (
+                                <button
+                                    key={item.id}
+                                    onClick={() => { jumpToSetting(item.id); setShortcutOpen(false); }}
+                                    className={`flex flex-col items-center justify-center gap-0.5 py-2 short:py-1 px-1 rounded-xl border-2 transition-all active:scale-95 ${
+                                        activeSetting === item.id
+                                            ? 'bg-blue-600 text-white border-blue-700 shadow'
+                                            : 'bg-white text-gray-700 border-gray-300'
+                                    }`}
+                                >
+                                    <span className={`w-6 h-6 short:w-5 short:h-5 rounded-lg text-xs flex items-center justify-center font-black shrink-0 ${
+                                        activeSetting === item.id ? 'bg-white/25 text-white' : 'bg-gray-200 text-gray-600'
+                                    }`}>{item.n}</span>
+                                    <span className="text-xs short:text-[11px] font-bold leading-tight text-center">{item.label}</span>
+                                </button>
+                            ))}
+                        </div>
+                    )}
+
+                    <button
+                        onClick={() => setShortcutOpen(v => !v)}
+                        className="w-full flex items-center justify-center gap-2 bg-blue-600 text-white py-3 short:py-2 rounded-2xl short:rounded-xl font-black shadow-lg active:scale-95 transition-all"
+                    >
+                        <span className="text-lg leading-none">{shortcutOpen ? '▾' : '▴'}</span>
+                        <span>{shortcutOpen ? '收起快捷欄' : '快速跳到其他設定'}</span>
+                        {!shortcutOpen && (
+                            <span className="text-xs font-bold bg-white/25 px-2 py-0.5 rounded-lg whitespace-nowrap">
+                                目前：{(SETTING_SHORTCUTS.find(x => x.id === activeSetting) || SETTING_SHORTCUTS[0]).label}
+                            </span>
+                        )}
+                    </button>
+                </div>
+
+
+                <ClearVoiceModal />
+
+            </div>
+            );
+        }
+
+        const BIG_TONES = ['ˇ', 'ˋ', 'ˊ', '˙'];
+        const spaceChar = language === 'zhuyin' ? '一聲' : 'SPACE';
+        const isSpaceEnabled = !getAvailableKeys || getAvailableKeys.includes(spaceChar);
+
+        return (
+            <div className={`app-shell w-full flex flex-col ${theme === "highContrast" ? "theme-contrast" : ""} ${currentTheme.bg} overflow-hidden select-none pb-2 md:pb-4 short:pb-1 relative`}>
+            
+
+            <ClearVoiceModal />
+
+            {noVoiceAlert && (
+                <div role="dialog" aria-modal="true" className="fixed inset-0 bg-black/70 z-[9999] flex items-center justify-center p-4">
+                    <div className="bg-white rounded-2xl p-5 max-w-md w-full shadow-2xl border-4 border-amber-400 max-h-[88dvh] overflow-y-auto">
+                        <p className="text-xl font-black text-gray-800 mb-2">🔇 這支手機好像還沒有中文發音</p>
+                        <p className="text-sm text-gray-600 leading-relaxed mb-3">
+                            溝通板是借用手機本身的語音來說話的。如果手機裡沒有中文發音檔，按下去就會沒有聲音。
+                        </p>
+
+                        <div className="bg-emerald-50 border-2 border-emerald-400 rounded-xl p-3 mb-3">
+                            <p className="text-sm font-bold text-emerald-900 mb-1">按下去應該會聽到這句話：</p>
+                            <p className="text-xl font-black text-emerald-800 text-center py-2 bg-white rounded-lg mb-2">
+                                「{VOICE_TEST_TEXT}」
+                            </p>
+                            <button
+                                onClick={() => speak(VOICE_TEST_TEXT, 'zhuyin')}
+                                className="w-full bg-emerald-600 text-white font-black py-4 rounded-xl shadow-md active:scale-95 transition-all"
+                            >🔊 先按這裡測試看看</button>
+
+                        </div>
+
+                        <div className="bg-amber-50 border-2 border-amber-300 rounded-xl p-3 text-sm leading-relaxed mb-3">
+                            <p className="font-black text-amber-900 mb-2">聽不到聲音的話，請這樣做：</p>
+                            {PLATFORM.os === 'ios' ? (
+                                <ol className="list-decimal pl-5 space-y-1 text-amber-900">
+                                    <li>打開手機的「設定」</li>
+                                    <li>點「輔助使用」→「朗讀內容」→「聲音」</li>
+                                    <li>選「中文（台灣）」並下載</li>
+                                </ol>
+                            ) : (
+                                <ol className="list-decimal pl-5 space-y-1 text-amber-900">
+                                    <li>打開手機的「設定」</li>
+                                    <li>在最上面的搜尋框打「<strong>文字轉語音</strong>」</li>
+                                    <li>點進去，選「<strong>Google 文字轉語音</strong>」</li>
+                                    <li>點「安裝語音資料」，選<strong>中文（台灣）</strong>下載</li>
+                                </ol>
+                            )}
+                            <p className="mt-2 text-amber-800">下載完成後，回到這個溝通板重新打開一次就可以了。</p>
+                        </div>
+
+                        <p className="text-xs text-gray-500 mb-3">
+                            ※ 也請順便確認：手機的<strong>媒體音量</strong>有沒有開、側邊的<strong>靜音鍵</strong>是不是被撥到靜音、
+                            以及有沒有連著<strong>藍牙耳機或喇叭</strong>（聲音可能跑到那邊去了）。
+                        </p>
+
+                        <button
+                            onClick={() => setNoVoiceAlert(false)}
+                            className="w-full bg-gray-700 text-white font-black py-3 rounded-xl active:scale-95 transition-all"
+                        >我知道了，先繼續使用</button>
+                    </div>
+                </div>
+            )}
+
+            {fsHint && (
+                <div role="dialog" aria-modal="true" className="fixed inset-0 bg-black/60 z-[9999] flex items-center justify-center p-4">
+                    <div className="bg-white rounded-2xl p-6 max-w-sm w-full text-center shadow-2xl border-4 border-amber-400">
+                        <p className="text-lg font-black text-gray-800 mb-2">這台裝置不支援網頁全螢幕</p>
+                        <p className="text-sm text-gray-600 leading-relaxed mb-4">
+                            {isStandalone
+                                ? '不過您已經是從桌面圖示打開的，本來就已經是全螢幕了。'
+                                : 'iPhone 的 Safari 沒有這個功能。請到「設定」把溝通板加到主畫面，之後從桌面圖示打開，就會自動是全螢幕、沒有網址列。'}
+                        </p>
+                        <button onClick={() => setFsHint(false)} className="w-full bg-amber-500 text-white font-black py-3 rounded-xl active:scale-95 transition-all">
+                            我知道了
+                        </button>
+                    </div>
+                </div>
+            )}
+
+            {/* 核心升級：橫向自適應的系統檢查畫面 */}
+            {setupState > 0 && (
+                <div className="fixed inset-0 bg-black/70 z-[9999] flex items-center justify-center p-4 backdrop-blur-sm">
+                    <div className="bg-white rounded-3xl p-5 md:p-6 short:p-4 setup-card max-w-sm short:max-w-3xl w-full shadow-2xl flex flex-col short:flex-row items-start short:items-center text-center short:text-left border-4 border-[#92A8D1] gap-3 short:gap-5">
+                        
+                        {/* 左半部(直立時在上半部) */}
+                        <div className="setup-scroll flex-1 flex flex-col items-center short:items-start w-full">
+                            {setupState === 1 && (
+                                <>
+                                    <div className="w-16 h-16 border-8 border-blue-200 border-t-blue-600 rounded-full animate-spin mb-4"></div>
+                                    <h3 className="text-xl md:text-2xl font-black text-gray-800 mb-2">🔍 系統檢查中...</h3>
+                                    <p className="text-base text-gray-600 mb-2 leading-relaxed">
+                                        正在為您檢查最新的系統檔案。<br/>
+                                        <span className="text-blue-600 font-bold">請稍候幾秒鐘...</span>
+                                    </p>
+                                </>
+                            )}
+                            {setupState === 3 && (
+                                <>
+                                    <div className="w-full bg-gray-200 rounded-full h-4 mb-4 overflow-hidden relative">
+                                        <div className="bg-blue-600 h-4 rounded-full transition-all duration-300" style={{ width: `${updateProgress}%` }}></div>
+                                    </div>
+                                    <h3 className="text-xl md:text-2xl font-black text-blue-800 mb-2">系統更新中，請勿關閉</h3>
+                                    <p className="text-base text-gray-600 mb-2 leading-relaxed">
+                                        發現新版本！正在下載最新的檔案...<br/>
+                                    </p>
+                                </>
+                            )}
+                            {setupState === 2 && (
+                                <>
+                                    <div className="w-12 h-12 md:w-16 md:h-16 bg-green-100 rounded-full flex items-center justify-center mb-3 shadow-inner">
+                                        <span className="text-2xl md:text-3xl">✅</span>
+                                    </div>
+                                    <h3 className="text-lg md:text-2xl font-black text-gray-800 mb-2">準備就緒</h3>
+                                    <p className="text-sm md:text-base text-gray-600 mb-2 leading-relaxed">
+                                        所有檔案都已經準備好了。<br/>
+                                        <span className="inline-block mt-2 bg-[#F7CAC9] text-gray-800 px-3 py-1.5 rounded-lg font-bold">
+                                            現在出門沒網路也能正常使用囉！
+                                        </span>
+                                    </p>
+                                </>
+                            )}
+                        </div>
+
+                        {/* 右半部(直立時在下半部)：只在狀態2才顯示安裝提示與操作按鈕 */}
+                        {setupState === 2 && (
+                            <div className="setup-scroll flex-1 w-full flex flex-col gap-2.5 short:gap-2">
+                                {/* 開場就讓使用者確認「聽不聽得到聲音」。
+                                    沒人在旁邊協助時，越早發現沒聲音越好，
+                                    不要等打完一整句才發現按了都沒反應。 */}
+                                <div className="w-full bg-emerald-50 border-2 border-emerald-400 rounded-xl p-2.5 text-left">
+                                    <button
+                                        onClick={() => speak(VOICE_TEST_TEXT, 'zhuyin')}
+                                        className="w-full bg-emerald-600 text-white font-black py-2.5 rounded-xl shadow-md active:scale-95 transition-all"
+                                    >🔊 按這裡測試發音</button>
+                                    <p className="text-xs text-emerald-800 mt-1.5 leading-snug">
+                                        應該會聽到「<strong>{VOICE_TEST_TEXT}</strong>」。<br/>
+                                        沒聲音的話，先確認手機<strong>媒體音量</strong>、靜音鍵與藍牙耳機。
+                                    </p>
+                                </div>
+
+                                {/* 手機橫放時畫面很矮，完整安裝說明會把按鈕擠出畫面。
+                                    橫放只留一行提示，完整步驟到設定區看。 */}
+                                <div className="w-full text-left short:hidden">
+                                    <p className="text-sm text-gray-700 font-black mb-1.5">💡 建議把溝通板放到桌面：</p>
+                                    <InstallGuide
+                                        compact
+                                        isInstalled={isInstalled}
+                                        isStandalone={isStandalone}
+                                        installPrompt={installPrompt}
+                                        isInstalling={isInstalling}
+                                        onInstall={handleInstall}
+                                    />
+                                </div>
+                                <p className="hidden short:block w-full text-left text-xs text-gray-600 bg-blue-50 border border-blue-200 rounded-lg px-2 py-1.5 leading-snug">
+                                    💡 想把溝通板裝到桌面？按右下角「<strong>設定</strong>」，第 1 項有完整步驟。
+                                </p>
+
+                                <label className="flex items-center gap-2 text-xs md:text-sm text-gray-600 cursor-pointer font-bold select-none justify-center short:justify-start">
+                                    <input 
+                                        type="checkbox" 
+                                        checked={dontShowAgain}
+                                        onChange={(e) => setDontShowAgain(e.target.checked)}
+                                        className="w-4 h-4 md:w-5 md:h-5 rounded text-blue-600"
+                                    />
+                                    以後打開不要再顯示此畫面
+                                </label>
+
+                                <button 
+                                    onClick={handleStartUsing}
+                                    className="w-full shrink-0 bg-[#92A8D1] hover:bg-blue-500 text-white font-black text-base md:text-lg py-2.5 md:py-3 rounded-xl shadow-md active:scale-95 transition-all mt-1"
+                                >
+                                    知道了，開始使用
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            )}
+
+            <div className="h-[40%] short:h-[35%] w-full flex gap-1 p-2 md:p-4 short:p-1 min-h-0 shrink-0">
+                <button onClick={handlePlayVoice}
+                aria-label="播音，把打好的內容唸出來" className="w-20 md:w-28 short:w-24 flex flex-col items-center justify-center bg-emerald-500 text-white rounded-xl md:rounded-2xl short:rounded-lg shadow-md active:scale-95 transition-transform">
+                <Play className="w-10 h-10 md:w-12 md:h-12 short:w-8 short:h-8 fill-current" />
+                <span className="text-sm md:text-lg short:text-sm font-bold mt-2 short:mt-1">播音</span>
+                </button>
+
+                <div role="status" aria-live="polite" aria-atomic="true" aria-label="已輸入的內容"
+                    className={`flex-1 rounded-xl md:rounded-2xl short:rounded-lg p-4 short:p-3 overflow-y-auto ${currentTheme.displayBg} ${currentTheme.displayBorder} shadow-inner flex items-start content-start relative`}>
+                {/* 復原鈕：實務上多數使用者寧可重打，所以做小、放角落，
+                    不佔住顯示區，也不干擾接下來的輸入。 */}
+                {undoBuffer && completedInputs.length === 0 && currentSyllable.length === 0 && (
+                    <button
+                        onClick={handleUndoClear}
+                        aria-label="復原剛剛清空的內容"
+                        className="absolute bottom-2 right-2 flex items-center gap-1 bg-amber-100 border-2 border-amber-500 rounded-lg px-2.5 py-1.5 text-amber-900 font-bold text-xs md:text-sm shadow-sm active:scale-95 transition-transform"
+                    >
+                        <span className="text-base leading-none">↩</span>
+                        <span>復原</span>
+                    </button>
+                )}
+                <div className={`font-bold tracking-widest flex flex-wrap gap-x-2 gap-y-1 md:gap-x-3 md:gap-y-2 short:gap-x-1 short:gap-y-1 ${currentTheme.text} break-words w-full`} style={{ fontSize: `${displayFontSize}px`, lineHeight: '1.4' }}>
+                    {completedInputs.map((s, i) => <span key={i}>{language === 'korean' ? getHangulFromJamo(s.trim()) : s}</span>)}
+                    <span className="border-b-[0.1em] border-current min-w-[0.5em] h-[1.2em]">
+                        {language === 'korean' ? getHangulFromJamo(currentSyllable.join('')) : currentSyllable.join('')}
+                    </span>
+                </div>
+                </div>
+
+                <div className="w-20 md:w-28 short:w-24 flex flex-col gap-2 short:gap-1">
+                {buttonOrder === 'deleteFirst' ? (
+                    <>
+                        <button onClick={handleBackspace}
+                aria-label="倒退，刪除最後一個字" className="flex-1 flex flex-col items-center justify-center bg-amber-500 text-white rounded-xl md:rounded-2xl short:rounded-lg shadow-md active:scale-95 transition-transform">
+                            <Delete className="w-8 h-8 md:w-10 md:h-10 short:w-7 short:h-7" />
+                            <span className="text-xs md:text-base short:text-[11px] font-bold mt-1 short:mt-0">倒退</span>
+                        </button>
+                        <button onClick={handleClear}
+                aria-label="清空全部內容" className="flex-1 flex flex-col items-center justify-center bg-rose-500 text-white rounded-xl md:rounded-2xl short:rounded-lg shadow-md active:scale-95 transition-transform">
+                            <Trash2 className="w-8 h-8 md:w-10 md:h-10 short:w-7 short:h-7" />
+                            <span className="text-xs md:text-base short:text-[11px] font-bold mt-1 short:mt-0">清空</span>
+                        </button>
+                    </>
+                ) : (
+                    <>
+                        <button onClick={handleClear} className="flex-1 flex flex-col items-center justify-center bg-rose-500 text-white rounded-xl md:rounded-2xl short:rounded-lg shadow-md active:scale-95 transition-transform">
+                            <Trash2 className="w-8 h-8 md:w-10 md:h-10 short:w-7 short:h-7" />
+                            <span className="text-xs md:text-base short:text-[11px] font-bold mt-1 short:mt-0">清空</span>
+                        </button>
+                        <button onClick={handleBackspace} className="flex-1 flex flex-col items-center justify-center bg-amber-500 text-white rounded-xl md:rounded-2xl short:rounded-lg shadow-md active:scale-95 transition-transform">
+                            <Delete className="w-8 h-8 md:w-10 md:h-10 short:w-7 short:h-7" />
+                            <span className="text-xs md:text-base short:text-[11px] font-bold mt-1 short:mt-0">倒退</span>
+                        </button>
+                    </>
+                )}
+                </div>
+            </div>
+
+            <div className="flex-1 flex flex-col px-1 md:px-3 short:px-1 short:md:px-2 gap-0.5 md:gap-2 short:gap-0 mt-0.5 short:mt-0 min-h-0 overflow-hidden justify-center">
+                {KEYBOARD_LAYOUTS[language].map((row, rowIndex) => (
+                <div key={rowIndex} className="flex-1 flex gap-1 md:gap-2 short:gap-1 justify-center">
+                    {row.map((char, colIndex) => {
+                    if (char === '') {
+                        return <div key={`${rowIndex}-${colIndex}`} className="flex-1 basis-0 min-w-0 h-full border border-transparent"></div>;
+                    }
+
+                    const isEnabled = !getAvailableKeys || getAvailableKeys.includes(char);
+                    const isBigTone = BIG_TONES.includes(char);
+                    const isPunctuation = language === 'zhuyin' && PUNCTUATIONS.includes(char);
+                    const isBigSymbol = isBigTone || isPunctuation;
+
+                    const textClass = isBigSymbol 
+                        ? 'text-4xl sm:text-5xl md:text-6xl short:text-3xl short:md:text-5xl font-black'
+                        : 'font-extrabold';
+
+                    return (
+                        <button
+                        key={`${rowIndex}-${colIndex}`}
+                        onClick={() => isEnabled && handleKeyPress(char)}
+                        aria-label={char}
+                        aria-disabled={!isEnabled}
+                        title={isEnabled ? char : char + '（目前拼不出這個組合）'}
+                        style={
+                            // 停用鍵也要維持相同字級與大小，只有顏色和底紋不同。
+                            // 否則按鍵一變灰字就縮小，畫面會跳動、也不易辨認是哪個符號。
+                            isBigSymbol
+                                ? (!isEnabled ? disabledStyle : {})
+                                : (!isEnabled
+                                    ? { ...disabledStyle, fontSize: `min(${keyboardFontSize}px, 90cqh)` }
+                                    : { fontSize: `min(${keyboardFontSize}px, 90cqh)` })
+                        }
+                        className={`
+                            key-cell flex-1 basis-0 min-w-0 h-full rounded-xl md:rounded-2xl short:rounded-lg short:md:rounded-xl shadow flex items-center justify-center 
+                            transition-all select-none touch-manipulation overflow-hidden p-0
+                            ${isEnabled ? `${currentTheme.keyBg} ${currentTheme.keyText} ${currentTheme.keyBorder} ${currentTheme.keyActive}` : ''}
+                        `}
+                        >
+                        {isBigTone ? (
+                            <ToneIcon char={char} className="w-[55%] h-[55%] md:w-[60%] md:h-[60%] short:w-[50%] short:h-[50%]" />
+                        ) : (
+                            <span className={`block w-full text-center leading-none overflow-hidden ${textClass}`}>{char}</span>
+                        )}
+                        </button>
+                    );
+                    })}
+                </div>
+                ))}
+            </div>
+
+            <div className="h-14 md:h-20 short:h-[15%] flex justify-between gap-2 px-2 md:px-4 short:p-1 mt-0.5 shrink-0 min-h-0">
+                
+                <button 
+                onClick={() => {
+                    const currentIndex = enabledLanguages.indexOf(language);
+                    const nextIndex = (currentIndex + 1) % enabledLanguages.length;
+                    setLanguage(enabledLanguages[nextIndex]);
+                }} 
+                className="flex-[1.5] basis-0 min-w-0 flex flex-col items-center justify-center bg-blue-400 text-white rounded-xl short:rounded-lg shadow-md active:scale-95 px-1 transition-transform overflow-hidden"
+                >
+                <Globe className="w-6 h-6 mb-1 short:w-4 short:h-4 short:mb-0" />
+                <span className="text-xs md:text-sm short:text-[11px] font-bold tracking-widest text-center break-words leading-tight">
+                    {LANG_SETTINGS[language]?.label}
+                </span>
+                </button>
+
+                <button 
+                onClick={() => isSpaceEnabled && handleKeyPress(spaceChar)}
+                style={!isSpaceEnabled ? disabledStyle : {}}
+                className={`flex-[5] basis-0 min-w-0 overflow-hidden flex items-center justify-center rounded-xl short:rounded-lg shadow-md active:scale-95 transition-all
+                    text-xl md:text-3xl short:text-base font-bold tracking-widest
+                    ${isSpaceEnabled ? `${currentTheme.keyBg} ${currentTheme.keyText} ${currentTheme.keyBorder} ${currentTheme.keyActive}` : ''}
+                `}
+                >
+                {language === 'zhuyin' ? '一聲' : language === 'korean' ? '띄어쓰기 (空格)' : language === 'japanese' ? '空白' : '空白鍵'}
+                </button>
+
+<button 
+    onClick={toggleFullscreen}
+                aria-label={isFullscreen ? "離開全螢幕" : "進入全螢幕"}
+    className="flex-[1.5] basis-0 min-w-0 overflow-hidden flex flex-col items-center justify-center bg-amber-600 text-white rounded-xl short:rounded-lg shadow-md active:scale-95 transition-transform"
+    >
+    <Maximize className="w-6 h-6 mb-1 short:w-4 short:h-4 short:mb-0" />
+    <span className="text-[11px] md:text-sm short:text-[11px] font-bold">{isFullscreen ? '離開全螢幕' : '全螢幕'}</span>
+    </button>
+
+                <button onClick={() => { setPendingFontSize(displayFontSize); setView('settings'); }} className="flex-[1.5] basis-0 min-w-0 overflow-hidden flex flex-col items-center justify-center bg-slate-500 text-white rounded-xl short:rounded-lg shadow-md active:scale-95 transition-transform">
+                <Settings className="w-6 h-6 mb-1 short:w-4 short:h-4 short:mb-0" />
+                <span className="text-[11px] md:text-sm short:text-[11px] font-bold">設定</span>
+                </button>
+            </div>
+
+            </div>
+        );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+    
+    <script>
+      if ('serviceWorker' in navigator) {
+        // 把 Service Worker 回報的下載進度轉成網頁事件
+        navigator.serviceWorker.addEventListener('message', function (e) {
+          const d = e.data || {};
+          if (d.type === 'cache-start' || d.type === 'cache-progress') {
+            window.dispatchEvent(new CustomEvent('pwa-cache-progress', { detail: d }));
+          } else if (d.type === 'cache-done') {
+            window.dispatchEvent(new CustomEvent('pwa-cache-done'));
+          }
+        });
+        window.addEventListener('load', () => {
+          // 已經有可用的 Service Worker（第二次以後開啟）就直接算準備好
+          navigator.serviceWorker.ready.then(() => {
+            window.dispatchEvent(new CustomEvent('pwa-ready'));
+          });
+          navigator.serviceWorker.register('sw.js').then(reg => {
+              console.log('ServiceWorker 註冊成功');
+              reg.addEventListener('updatefound', () => {
+                const newWorker = reg.installing;
+                window.dispatchEvent(new CustomEvent('pwa-update-started'));
+                newWorker.addEventListener('statechange', () => {
+                  if (newWorker.state === 'installed') {
+                    window.dispatchEvent(new CustomEvent('pwa-installed'));
+                  }
+                });
+              });
+            }).catch(error => console.log('ServiceWorker 註冊失敗:', error));
+        });
+      }
+    </script>
+</body>
+</html>
